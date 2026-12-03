@@ -5371,8 +5371,11 @@ class PPEDockWidget(QDockWidget):
             "gli": "GLI",
             "ngrdi": "NGRDI",
             "vari": "VARI",
+            "ldark": "darker than ground",
         }
         layers = ", ".join(names.get(n, n.upper()) for n in result.get("selected_layers", [])) or "—"
+        if result.get("plots_fitted"):  # 4.13.0
+            layers += " · fitted plot by plot ({} plots)".format(result["plots_fitted"])
         seconds = float((result.get("timings", {}) or {}).get("total", 0.0))
         self.run_summary.setText(
             "{}Canopy at {:.2f}{}: {}\nLayers: {} · {} votes\nMap: {}{}\nGuards removed: {}\nPPE {} · {}".format(

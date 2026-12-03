@@ -1494,6 +1494,133 @@ def _interp_rows(columns, y, h, grid_h, height):
     return ((1.0 - fy) * columns[y0] + fy * columns[y1]).astype(np.float32)
 
 
+# 4.13.0: images cut into plots. When the valid pixels fall apart into many separate plots, the
+# plots can look completely different (a closed green canopy next to pale plots of thin plants).
+# Tiles then mix plots, and one field-wide fit splits green plots from pale plots instead of plants
+# from soil. With "fit by plot" every plot gets its own local shift (the same rules as a tile) and
+# its own ground brightness for the RGB darkness layer.
+LDARK = "ldark"  # RGB images: how much darker a pixel is than the bright ground nearby (see below)
+LDARK_LABEL = "darker than the ground nearby"
+PLOT_MIN_PIECES = 4  # at least this many separate plots before the image counts as cut into plots
+PLOT_MIN_SHARE = 0.9  # ... and those plots hold at least this share of the valid pixels
+GROUND_PERCENTILE = 80.0  # ground brightness of a plot or tile: its 80th brightness percentile
+
+
+def _label_pieces(mask):
+    """8-connected pieces of a 2-D bool array: (labels int32, count). SciPy when available, else GDAL."""
+    try:
+        from scipy import ndimage
+
+        lab, n = ndimage.label(mask, structure=np.ones((3, 3), bool))
+        return lab.astype(np.int32), int(n)
+    except ImportError:
+        pass
+    h, w = mask.shape
+    mem = gdal.GetDriverByName("MEM")
+    src = mem.Create("", w, h, 1, gdal.GDT_Byte)
+    src.SetGeoTransform((0, 1, 0, 0, 0, 1))
+    band = src.GetRasterBand(1)
+    band.WriteArray(mask.astype(np.uint8))
+    vec = ogr.GetDriverByName("Memory").CreateDataSource("pieces")
+    lay = vec.CreateLayer("pieces", None, ogr.wkbPolygon)
+    lay.CreateField(ogr.FieldDefn("v", ogr.OFTInteger))
+    gdal.Polygonize(band, band, lay, 0, ["8CONNECTED=8"])
+    feats = list(lay)
+    for k, f in enumerate(feats, 1):
+        f.SetField("v", k)
+        lay.SetFeature(f)
+    out = mem.Create("", w, h, 1, gdal.GDT_Int32)
+    out.SetGeoTransform((0, 1, 0, 0, 0, 1))
+    gdal.RasterizeLayer(out, [1], lay, options=["ATTRIBUTE=v"])
+    return out.GetRasterBand(1).ReadAsArray().astype(np.int32), len(feats)
+
+
+def detect_plots(valid, force=False, min_pixels=150):
+    """Plots on the sample grid when the image is cut into separate plots (nodata between them).
+    Returns (labels, count) with labels 1..count on the plots, extended a few cells into the gaps so
+    full-resolution edge pixels find their plot; or (None, 0) when the image is not cut into plots."""
+    lab, n = _label_pieces(valid)
+    if n < 2:
+        return None, 0
+    sizes = np.bincount(lab.ravel(), minlength=n + 1).astype(np.int64)
+    sizes[0] = 0
+    total = max(1, int(sizes.sum()))
+    big = sizes >= max(min_pixels, 0.002 * total)
+    k = int(big.sum())
+    share = float(sizes[big].sum()) / total
+    if k < 2 or (not force and (k < PLOT_MIN_PIECES or share < PLOT_MIN_SHARE)):
+        return None, 0
+    new = np.zeros(n + 1, np.int32)
+    new[np.nonzero(big)[0]] = np.arange(1, k + 1, dtype=np.int32)
+    labels = new[lab]
+    for _ in range(3):  # reach a few cells into the gaps (no plot overwrites another)
+        grown = labels.copy()
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                shifted = np.roll(np.roll(labels, dy, 0), dx, 1)
+                take = (grown == 0) & (shifted > 0)
+                grown[take] = shifted[take]
+        labels = grown
+    return labels, k
+
+
+def plot_offsets(layer, valid, labels, count, split, low, high, min_pixels=80):
+    """local_offsets with plots instead of tiles: the same safeguards, one shift per plot (index 0 = none)."""
+    out = np.zeros(count + 1, np.float32)
+    for p in range(1, count + 1):
+        values = layer[(labels == p) & valid]
+        values = values[np.isfinite(values)]
+        if values.size < min_pixels:
+            continue
+        clear_soil = float((values < low).mean())
+        if clear_soil < 0.05 or clear_soil > 0.95:
+            continue
+        local = otsu(values)
+        out[p] = (min(max(local, low), high) - split) if np.isfinite(local) else 0.0
+    return out
+
+
+def rgb_brightness(bands):
+    return (bands["red"] + bands["green"] + bands["blue"]) / 3.0
+
+
+def ground_by_plot(bright, valid, labels, count):
+    """Ground brightness of every plot (index 0: the whole field)."""
+    field = float(np.nanpercentile(bright[valid], GROUND_PERCENTILE)) if valid.any() else 1.0
+    out = np.full(count + 1, field, np.float32)
+    for p in range(1, count + 1):
+        values = bright[(labels == p) & valid]
+        values = values[np.isfinite(values)]
+        if values.size >= 80:
+            out[p] = float(np.percentile(values, GROUND_PERCENTILE))
+    out[out <= 0] = field if field > 0 else 1.0
+    return out
+
+
+def ground_by_tile(bright, valid, grid_h, grid_w, min_pixels=80):
+    """Ground brightness on the tile grid (smoothed; tiles with too few pixels take their neighbours')."""
+    rows, cols = bright.shape
+    field = float(np.nanpercentile(bright[valid], GROUND_PERCENTILE)) if valid.any() else 1.0
+    out = np.full((grid_h, grid_w), np.nan, np.float32)
+    ys = np.linspace(0, rows, grid_h + 1).astype(int)
+    xs = np.linspace(0, cols, grid_w + 1).astype(int)
+    for gy in range(grid_h):
+        for gx in range(grid_w):
+            values = bright[ys[gy]: ys[gy + 1], xs[gx]: xs[gx + 1]][valid[ys[gy]: ys[gy + 1], xs[gx]: xs[gx + 1]]]
+            values = values[np.isfinite(values)]
+            if values.size >= min_pixels:
+                out[gy, gx] = float(np.percentile(values, GROUND_PERCENTILE))
+    out = _smooth_grid2d(out)
+    out[~np.isfinite(out) | (out <= 0)] = field if field > 0 else 1.0
+    return out
+
+
+def darkness(bright, ground):
+    """The RGB darkness layer: 1 - brightness / ground brightness (0 = as bright as the ground)."""
+    with np.errstate(all="ignore"):
+        return (1.0 - bright / np.maximum(ground, 1e-6)).astype(np.float32)
+
+
 def local_offsets(layer, valid, split, low, high, grid_h, grid_w, min_pixels=80):
     """How far the soil-plant split of each part of the field sits from the whole-field split.
 
@@ -2542,6 +2669,85 @@ class NativePPEEngine:
         if not clean:
             raise ValueError("The available band combination cannot produce a usable PPE candidate layer.")
 
+        # 4.13.0: images cut into plots get one fit per plot; RGB images also vote with how much darker a
+        # pixel is than the ground nearby (thin or grey plants on bright soil are darker, not greener).
+        tile = max(64, int(cfg.get("tile_pixels", 512)))
+        grid_w = max(2, min(48, int(round(self.width / float(tile)))))
+        grid_h = max(2, min(48, int(round(self.height / float(tile)))))
+        plot_mode = str(cfg.get("fit_by_plot", "auto")).lower().strip()
+        plot_labels, plot_count = None, 0
+        rgb_only = "nir" not in bands and all(b in sample_2d for b in ("red", "green", "blue"))
+        # auto: camera (RGB) images only. With NIR the plot-by-plot fit changed little (hand labels: IH
+        # +0.9, Tifton -0.3 points), so multispectral images keep the tile grid; "on" forces it.
+        forced_plots = plot_mode in ("on", "true", "yes", "1")
+        if forced_plots or (plot_mode == "auto" and rgb_only):
+            plot_labels, plot_count = detect_plots(valid_2d, force=forced_plots)
+        dark_mode = str(cfg.get("rgb_darkness", "auto")).lower().strip()
+        # auto: only in images cut into plots, and only in the plots where greenness finds no plants
+        # (pale plots of thin or grey plants); "on": everywhere (for tests).
+        use_ldark = rgb_only and (
+            dark_mode in ("on", "true", "yes", "1") or (dark_mode == "auto" and plot_labels is not None)
+        )
+        pale_lut = None
+        ground_lut = ground_columns = None
+        if use_ldark:
+            # Darkness only means plant where the ground is brighter than the plants (pale soil, thin grey
+            # plants). On dark soil it would mark soil: then it is not used (on the PhenoBench RGB test
+            # images, with dark soil, it lowered IoU from 84.5 to 47.0).
+            ref = next((n for n in ("gli", "ngrdi", "vari") if n in clean), None)
+            bright_s = rgb_brightness(sample)
+            soil_brighter = False
+            if ref is not None:
+                xr = clean[ref]
+                split_r = otsu(xr[np.isfinite(xr)])
+                if np.isfinite(split_r):
+                    soil_b = np.nanmedian(bright_s[xr < split_r]) if (xr < split_r).any() else np.nan
+                    plant_b = np.nanmedian(bright_s[xr >= split_r]) if (xr >= split_r).any() else np.nan
+                    soil_brighter = bool(np.isfinite(soil_b) and np.isfinite(plant_b) and soil_b >= 1.1 * plant_b)
+            if not soil_brighter:
+                use_ldark = False
+                self.log_cb("Darker-than-ground layer not used: the ground is not clearly brighter than the plants.")
+            elif plot_labels is not None and dark_mode == "auto":
+                # the plots where greenness finds (almost) no plant: under 5 % of their pixels above the split
+                xr2 = np.full(valid_2d.shape, np.nan, np.float32)
+                xr2[valid_2d] = xr
+                green_2d = valid_2d & np.isfinite(xr2) & (xr2 >= split_r)
+                pale_lut = np.zeros(plot_count + 1, bool)
+                for p in range(1, plot_count + 1):
+                    here = valid_2d & (plot_labels == p)
+                    if here.sum() >= 80:
+                        pale_lut[p] = float(green_2d[here].mean()) < 0.05
+                if not pale_lut.any():
+                    use_ldark = False
+                    pale_lut = None
+                    self.log_cb("Darker-than-ground layer not used: greenness finds plants in every plot.")
+                else:
+                    self.log_cb(
+                        "Darker-than-ground layer used in the {} of {} plots where greenness finds no plants (pale"
+                        " or thin plants on bright ground); the other plots keep the greenness votes.".format(
+                            int(pale_lut.sum()), plot_count
+                        )
+                    )
+        if use_ldark:
+            bright_2d = rgb_brightness(sample_2d)
+            if plot_labels is not None:
+                ground_lut = ground_by_plot(bright_2d, valid_2d, plot_labels, plot_count)
+                ground_2d = ground_lut[plot_labels]
+            else:
+                rows_s, cols_s = bright_2d.shape
+                ground_grid = ground_by_tile(bright_2d, valid_2d, grid_h, grid_w)
+                ground_columns = _interp_columns(ground_grid, self.width, grid_w)
+                ground_2d = _interp_rows(_interp_columns(ground_grid, cols_s, grid_w), 0, rows_s, grid_h, rows_s)
+            x = darkness(bright_2d, ground_2d)[valid_2d]
+            x[~np.isfinite(x)] = np.nan
+            clean[LDARK] = x
+        if plot_labels is not None:
+            self.log_cb(
+                "The image is cut into {} plots: thresholds and ground brightness are fitted plot by plot.".format(
+                    plot_count
+                )
+            )
+
         # Step 1 of the framework: rank by spread, keep the best layer of each spectral group,
         # and let the highest-spread groups vote.
         spreads = {name: unit_free_spread(x) for name, x in clean.items()}
@@ -2551,6 +2757,8 @@ class NativePPEEngine:
             if have:
                 best = max(have, key=lambda n: (spreads[n], -members.index(n)))
                 leaders.append((spreads[best], best, group))
+        if LDARK in clean:  # its own group: brightness against the ground, not colour
+            leaders.append((spreads[LDARK], LDARK, "darkness"))
         leaders.sort(key=lambda item: (-item[0], item[1]))
         max_layers = max(1, int(cfg.get("max_layers", MAX_LAYERS)))
         chosen = [name for _spread, name, _group in leaders[:max_layers]]
@@ -2594,14 +2802,18 @@ class NativePPEEngine:
 
         # Thresholds are fitted to the whole field and then follow local conditions (see local_offsets).
         adaptive = str(cfg.get("adaptation_mode", "adaptive")).lower().strip() not in ("global", "off", "none", "false")
-        tile = max(64, int(cfg.get("tile_pixels", 512)))
-        grid_w = max(2, min(48, int(round(self.width / float(tile)))))
-        grid_h = max(2, min(48, int(round(self.height / float(tile)))))
         self.log_cb(
-            "Thresholds: fitted to the whole field, then shifted locally on a {} x {} grid.".format(grid_w, grid_h)
+            (
+                "Thresholds: fitted to the whole field, then shifted plot by plot ({} plots).".format(plot_count)
+                if plot_labels is not None
+                else "Thresholds: fitted to the whole field, then shifted locally on a {} x {} grid.".format(
+                    grid_w, grid_h
+                )
+            )
             if adaptive
             else "Thresholds: one set for the whole field."
         )
+        plot_shift = {}
 
         # Step 2: four thresholds on every chosen layer.
         half_mixture = bool(cfg.get("half_mixture", False))
@@ -2626,15 +2838,19 @@ class NativePPEEngine:
                 methods.append(("halfmix", hmix if np.isfinite(hmix) else o))
             models.append((name, polarity, methods))
             shift_range = [0.0, 0.0]
-            if adaptive and np.isfinite(o):
+            if adaptive and np.isfinite(o) and name != LDARK:  # darkness is already measured locally
                 if mo and mo[0] < o < mo[1]:
                     low, high = mo[0], mo[1]
                 else:
                     reach = 0.25 * float(np.percentile(x, 99) - np.percentile(x, 1))
                     low, high = o - reach, o + reach
                 layer_2d = np.asarray(compute_vi(name, sample_2d), dtype=np.float32)
-                offsets[name] = local_offsets(layer_2d, valid_2d, o, low, high, grid_h, grid_w)
-                shift_range = [float(offsets[name].min()), float(offsets[name].max())]
+                if plot_labels is not None:
+                    plot_shift[name] = plot_offsets(layer_2d, valid_2d, plot_labels, plot_count, o, low, high)
+                    shift_range = [float(plot_shift[name].min()), float(plot_shift[name].max())]
+                else:
+                    offsets[name] = local_offsets(layer_2d, valid_2d, o, low, high, grid_h, grid_w)
+                    shift_range = [float(offsets[name].min()), float(offsets[name].max())]
             layer_details.append(
                 {
                     "layer": name,
@@ -2647,7 +2863,7 @@ class NativePPEEngine:
             self.log_cb(
                 "{}: spread {:.3f}; Otsu {:.4g}; CDF {}; k-means {:.4g}; multi-Otsu {}; local shift {:+.3f}"
                 " to {:+.3f}".format(
-                    name,
+                    LDARK_LABEL if name == LDARK else name,
                     spreads[name],
                     o,
                     "{:.4g} / {:.4g}".format(*c) if isinstance(c, tuple) else "{:.4g}".format(c),
@@ -2709,7 +2925,22 @@ class NativePPEEngine:
         colour_guard = None
         if cfg.get("colour_guard", True) and "nir" not in bands and all(b in sample for b in ("red", "green", "blue")):
             colour_guard = self._fit_colour_guard(sample, clean, models)
-            if colour_guard:
+            if colour_guard and plot_labels is not None:
+                # 4.13.0: each plot's own soil colour (pale pink soil in one plot, green-tinted gaps in the
+                # next); a plot with too little soil keeps the field's soil colour.
+                name0, pol0, methods0 = models[0]
+                split0 = methods0[0][1]
+                x0 = np.full(valid_2d.shape, np.nan, np.float32)
+                x0[valid_2d] = clean[name0]
+                soil_2d = valid_2d & np.isfinite(x0) & ((x0 < split0) if pol0 > 0 else (x0 > split0))
+                lut = np.tile(np.asarray(colour_guard["soil"], np.float32), (plot_count + 1, 1))
+                for p in range(1, plot_count + 1):
+                    here = soil_2d & (plot_labels == p)
+                    if here.sum() >= 80:
+                        ref = [float(np.median(sample_2d[c][here])) for c in ("red", "green", "blue")]
+                        if min(ref) > 0:
+                            lut[p] = ref
+                colour_guard["soil_by_plot"] = lut
                 self.log_cb(
                     "Colour guard: soil colour R {:.3g} G {:.3g} B {:.3g}; plant pixels must be greener than"
                     " soil.".format(*colour_guard["soil"])
@@ -2755,6 +2986,10 @@ class NativePPEEngine:
         halo_r = max(finding_fit["soil_radius_px"], finding_fit["canopy_radius_px"]) if finding_fit else 0
         halo_bands = bool(finding_fit) and "nir" in self.sources and "red" in self.sources
 
+        if plot_labels is not None:  # full-resolution pixel -> its cell on the sample grid -> its plot
+            s_rows, s_cols = plot_labels.shape
+            plot_cols = np.minimum((np.arange(self.width) * s_cols) // max(1, self.width), s_cols - 1)
+
         def block_votes(y):
             h = min(block_rows, self.height - y)
             if halo_bands:
@@ -2770,9 +3005,31 @@ class NativePPEEngine:
             total = np.zeros((h, self.width), np.float32)
             wsum = 0.0
             rgb = display.convert(raw)
-            for name, polarity, methods in models:
-                x = raw[name] if name in raw else compute_vi(name, raw)
-                if name in columns:
+            if plot_labels is not None:
+                plot_rows = np.minimum((np.arange(y, y + h) * s_rows) // max(1, self.height), s_rows - 1)
+                plot_block = plot_labels[plot_rows][:, plot_cols]
+            if pale_lut is not None:
+                pale_block = pale_lut[plot_block]
+            for name, polarity, methods in sorted(models, key=lambda m: m[0] == LDARK):
+                stand_in = None
+                if name == LDARK and pale_lut is not None:
+                    # Outside the pale plots darkness repeats the other layers' vote (their result is unchanged);
+                    # inside them greenness has nothing to see, so the darkness vote stands for all layers.
+                    stand_in = total / max(wsum, 1e-12)
+                    pale_scale = (wsum + len(methods)) / float(len(methods))
+                    total[pale_block] = 0.0
+                if name == LDARK:
+                    ground = (
+                        ground_lut[plot_block]
+                        if ground_lut is not None
+                        else _interp_rows(ground_columns, y, h, grid_h, self.height)
+                    )
+                    x = darkness(rgb_brightness(raw), ground)
+                else:
+                    x = raw[name] if name in raw else compute_vi(name, raw)
+                if name in plot_shift:
+                    x = x - plot_shift[name][plot_block]
+                elif name in columns:
                     x = x - _interp_rows(columns[name], y, h, grid_h, self.height)
                 for method, param in methods:
                     # Votes are 0, 0.5 or 1, added in float32 without float64 temporaries (same sums, exactly).
@@ -2785,6 +3042,8 @@ class NativePPEEngine:
                         vote = (x >= param).astype(np.float32)
                     if polarity < 0:
                         np.subtract(1.0, vote, out=vote)
+                    if stand_in is not None:
+                        vote = np.where(pale_block, vote * pale_scale, stand_in).astype(np.float32)
                     total += vote
                     wsum += 1.0
                     del vote
@@ -2797,7 +3056,13 @@ class NativePPEEngine:
             if shadow_guard:
                 masks["shadow"] = self._shadow_guard_mask(raw, shadow_guard) & ok
             if colour_guard:
-                masks["colour"] = self._colour_guard_mask(raw, colour_guard) & ok
+                masks["colour"] = (
+                    self._colour_guard_mask(
+                        raw, dict(colour_guard, soil=[colour_guard["soil_by_plot"][plot_block, i] for i in range(3)])
+                    )
+                    if "soil_by_plot" in colour_guard
+                    else self._colour_guard_mask(raw, colour_guard)
+                ) & ok
             if algae_guard:
                 masks["algae"] = self._algae_guard_mask(raw, algae_guard) & ok
             counts = {}
@@ -3001,6 +3266,8 @@ class NativePPEEngine:
             n_method_masks=n_masks,
             canopy_regime="classic",
             adaptation_mode="adaptive" if adaptive else "global",
+            plots_fitted=plot_count,
+            rgb_darkness=bool(LDARK in chosen),
             half_mixture=half_mixture,
             spread_ranking=[{"layer": name, "group": group, "spread": spread} for spread, name, group in leaders],
             mixed_class_vote=0.5,

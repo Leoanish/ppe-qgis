@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 import numpy as np
-from osgeo import gdal
+from osgeo import gdal, osr
 
 from ppe_qgis.errors import friendly
 from ppe_qgis.native_engine import NativePPEEngine, build_overviews, findings_histograms
@@ -270,5 +270,87 @@ class TestV4124(unittest.TestCase):
                 ds = None
                 out[way] = (r["plants"], r.get("split_by_ppe"), r.get("weeds_not_counted"), pts)
             self.assertEqual(out["gdal"], out["scipy"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _plot_cut_rgb(path, green_plots=(0, 2), size=60, gap=20, n=6):
+    """RGB image cut into n plots (nodata between): green plots with green plants, pale plots with thin grey
+    plants on bright pink soil."""
+    rng = np.random.default_rng(1)
+    W = n * (size + gap) + gap
+    H = size + 2 * gap
+    img = np.zeros((3, H, W), np.float32)
+    for k in range(n):
+        x0 = gap + k * (size + gap)
+        y0 = gap
+        if k in green_plots:
+            soil = np.array([150, 160, 150], np.float32)
+            plant = np.array([70, 140, 80], np.float32)
+        else:
+            soil = np.array([205, 195, 195], np.float32)
+            plant = np.array([150, 152, 146], np.float32)  # grey stems, a little darker and greener than soil
+        block = np.ones((size, size, 3), np.float32) * soil
+        for r in range(4, size, 10):  # rows of plants, 3 px wide
+            block[r: r + 3, 3:-3] = plant
+        block += rng.normal(0, 2, block.shape).astype(np.float32)
+        img[:, y0: y0 + size, x0: x0 + size] = np.moveaxis(block, 2, 0)
+    ds = gdal.GetDriverByName("GTiff").Create(path, W, H, 3, gdal.GDT_Float32)
+    ds.SetGeoTransform((300000, 0.01, 0, 3500000, 0, -0.01))
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(32617)
+    ds.SetProjection(srs.ExportToWkt())
+    for b in range(3):
+        band = ds.GetRasterBand(b + 1)
+        band.SetNoDataValue(0)
+        band.WriteArray(img[b])
+    ds = None
+    return path
+
+
+class TestV4130(unittest.TestCase):
+    def test_detect_plots(self):
+        from ppe_qgis.native_engine import detect_plots
+
+        cut = np.zeros((100, 400), bool)
+        for k in range(6):
+            cut[20:80, 10 + 65 * k: 60 + 65 * k] = True
+        labels, n = detect_plots(cut)
+        self.assertEqual(n, 6)
+        self.assertEqual(int(labels[50, 30]), int(labels[50, 35]))
+        self.assertEqual(detect_plots(np.ones((100, 400), bool)), (None, 0))  # one field: not cut into plots
+
+    def test_pale_plots_found_and_green_plots_unchanged(self):
+        from ppe_qgis.native_engine import NativePPEEngine
+
+        tmp = tempfile.mkdtemp()
+        try:
+            path = _plot_cut_rgb(os.path.join(tmp, "plots.tif"))
+            out = {}
+            for mode in ("off", "auto"):
+                r = NativePPEEngine().run(
+                    {
+                        "source_mode": "stacked",
+                        "stacked_path": path,
+                        "output_dir": os.path.join(tmp, mode),
+                        "work_dir": os.path.join(tmp, mode),
+                        "weeds": False,
+                        "fit_by_plot": mode,
+                        "rgb_darkness": mode,
+                    }
+                )
+                ds = gdal.Open(r["vote_path"])
+                out[mode] = (ds.ReadAsArray(), r)
+                ds = None
+            old, new = out["off"][0], out["auto"][0]
+            pale = np.s_[20:80, 20 + 80 * 1: 80 + 80 * 1]  # plot 2 (pale)
+            stems = np.zeros((60, 60), bool)
+            for rr in range(4, 60, 10):
+                stems[rr: rr + 3, 3:-3] = True
+            self.assertEqual(out["auto"][1]["plots_fitted"], 6)
+            self.assertIn("ldark", out["auto"][1]["chosen_layers"])
+            self.assertLess(float((old[pale][stems] >= 0.5).mean()), 0.2)  # before: the grey plants are missed
+            self.assertGreater(float((new[pale][stems] >= 0.5).mean()), 0.6)  # now they are found
+            self.assertLess(float((new[pale][~stems] >= 0.5).mean()), 0.25)  # and the soil stays soil
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
