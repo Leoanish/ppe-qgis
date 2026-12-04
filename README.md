@@ -8,6 +8,8 @@ PPE separates plant pixels from soil in drone orthomosaics, with no training dat
 
 **How it works, in one paragraph.** PPE ranks the vegetation indices the image allows by how well they spread plant from soil. It splits the three best with four automatic thresholds (Otsu, CDF knee, k-means and multi-Otsu), and the twelve results vote. A pixel's vote is the share of those twelve that call it plant. Guards then remove shadows, algae on wet soil and grey objects. You choose the vote threshold with a live slider; for images with a NIR band PPE suggests one.
 
+**New in 4.15.1:** the number of zones you choose is the number on the map (bare ground counts as one), and Review is split into three sub-tabs: *One threshold*, *Zones* and *Crops*.
+
 **New in 4.15.0:** zones are easier to trust and use: each zone's slider starts at PPE's suggestion for it, with a one-line summary; smooth zone borders; optional row-aware zones; click a wrong spot to fix its zone; save and load zone settings; check the mask with your own labelled points. Runs are faster (a 48-megapixel field: 8.0 → 5.8 s; *Make zones* 9.3 → 5.0 s) with identical results, and old runs are removed from the working cache automatically (the last 5 are kept).
 
 **New in 4.14.2:** bare ground is a zone of its own (no part of the field is left without a zone); *Show zones on the map* colours each zone (yellow = palest … blue = greenest, grey = bare ground); zones are undone in one click with no rerun; the map always zooms to the result.

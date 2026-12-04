@@ -39,6 +39,7 @@ from qgis.PyQt.QtWidgets import (
     QSpinBox,
     QStyle,
     QStackedWidget,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QHeaderView,
@@ -1002,6 +1003,28 @@ class PPEDockWidget(QDockWidget):
         self._lock_saved = None
         layout.addWidget(self.lock_box)
 
+        # 4.15.1: three sub-tabs, so each way of setting thresholds has its own clean page
+        self.review_bar = QTabBar()
+        self.review_bar.setObjectName("reviewBar")
+        self.review_bar.setExpanding(True)
+        self.review_bar.setDrawBase(False)
+        for text, tip in (
+            ("One threshold", "One slider for the whole image"),
+            ("Zones", "PPE splits the field into zones that look alike, each with its own slider"),
+            ("Crops", "Draw areas yourself (e.g. two crops), each with its own slider"),
+        ):
+            self.review_bar.setTabToolTip(self.review_bar.addTab(text), tip)
+        layout.addWidget(self.review_bar)
+        self.review_pages = []
+        one_page = QWidget()
+        one = QVBoxLayout(one_page)
+        one.setContentsMargins(0, 0, 0, 0)
+        one.setSpacing(10)
+        self.review_pages.append(one_page)
+        layout.addWidget(one_page)
+        outer = layout
+        layout = one
+
         self.threshold_slider = QSlider(Qt.Orientation.Horizontal)
         self.threshold_slider.setRange(15, 95)
         self.threshold_slider.setSingleStep(1)
@@ -1037,8 +1060,34 @@ class PPEDockWidget(QDockWidget):
         layout.addWidget(self.curve_button)
 
         layout.addWidget(self._pale_card())
-        layout.addWidget(self._zonal_box())
-        layout.addWidget(self._crops_box())
+
+        zones_page = QWidget()
+        self.zones_layout = QVBoxLayout(zones_page)
+        self.zones_layout.setContentsMargins(0, 0, 0, 0)
+        self.zones_layout.setSpacing(10)
+        self.zones_layout.addWidget(self._zonal_box())
+        self.review_pages.append(zones_page)
+        outer.addWidget(zones_page)
+        crops_page = QWidget()
+        self.crops_layout = QVBoxLayout(crops_page)
+        self.crops_layout.setContentsMargins(0, 0, 0, 0)
+        self.crops_layout.setSpacing(10)
+        self.crops_card = self._crops_box()
+        self.crops_moved_note = QLabel(
+            "Zones are on, so their sliders are on the Zones tab. To draw your own crop areas instead, click Back to"
+            " one threshold there first."
+        )
+        self.crops_moved_note.setWordWrap(True)
+        self.crops_moved_note.setObjectName("ppeHint")
+        self.crops_moved_note.setVisible(False)
+        self.crops_layout.addWidget(self.crops_moved_note)
+        self.crops_layout.addWidget(self.crops_card)
+        self.review_pages.append(crops_page)
+        outer.addWidget(crops_page)
+        self.review_bar.currentChanged.connect(self._review_page)
+        self._review_page(0)
+
+        layout = outer
         layout.addWidget(self._check_box())
 
         self.apply_button = QPushButton("Finalize mask")
@@ -1243,15 +1292,18 @@ class PPEDockWidget(QDockWidget):
             row["status"].setText("✓ zone")
             row["fresh"] = True  # its slider moves to PPE's suggestion for it once the zone is ready
         self.add_crop_button.setEnabled(True)
+        self._place_crop_card()
+        if hasattr(self, "review_bar"):
+            self.review_bar.setCurrentIndex(1)
         self.crops_note.setText(
-            "PPE found {} zones that look different (plots or areas grouped by how green they are). Each zone has "
-            "its own slider below; rename them, redraw them or add your own.".format(len(zones))
+            "PPE found {} zones that look different (plots or areas grouped by how green they are), bare ground"
+            " included. Each has its own slider below; rename them, redraw them or add your own.".format(len(zones))
         )
         if self._drawn_rows():
             self._show_crop_layer()
             self._request_zones()
             self.append_log(
-                "Zones: {} areas, each with its own threshold slider under Crops in this image.".format(
+                "Zones: {} areas, each with its own threshold slider on the Zones tab.".format(
                     len(self._drawn_rows())
                 )
             )
@@ -4974,7 +5026,7 @@ class PPEDockWidget(QDockWidget):
             "PPE splits the field into zones of areas that look alike, from palest to greenest; bare ground "
             "(roads, alleys, edges) is a zone of its own. "
             "Inside a zone everything works as before, but the zone is fitted on its own and gets its own slider "
-            "under Crops in this image. "
+            "below. "
             "With plots (an image cut into plots, or a plot file), each plot is fitted on its own and plots that "
             "look alike form a zone. "
             "Each zone's slider starts at PPE's suggestion for it: the steadiest setting, where the zone's mask "
@@ -4999,7 +5051,9 @@ class PPEDockWidget(QDockWidget):
         self.zone_count.setRange(2, 12)
         self.zone_count.setValue(4)
         self.zone_count.setSuffix(" zones")
-        self.zone_count.setToolTip("How many zones: 4 to start; add more for finer control")
+        self.zone_count.setToolTip(
+            "How many zones on the map, bare ground (roads, alleys, edges) included: 4 to start; more for finer control"
+        )
         self.zone_button = QPushButton("Make zones")
         self.zone_button.setProperty("secondary", True)
         line.addWidget(self.zonal_check)
@@ -5089,8 +5143,7 @@ class PPEDockWidget(QDockWidget):
         self.zone_count.setEnabled(on and ready)
         self.zone_button.setText(("Remake with {} zones" if have else "Make {} zones").format(self.zone_count.value()))
         self.zone_button.setVisible(on)
-        crop_zones = sum(1 for z in (self.result or {}).get("zones") or [] if not z.get("bare"))
-        self.zone_button.setEnabled(on and ready and crop_zones != self.zone_count.value())
+        self.zone_button.setEnabled(on and ready and have != self.zone_count.value())
         # 4.14.1: undo is always one visible click while zones are on the map
         self.zone_undo_button.setVisible(bool(have))
         self.zone_undo_button.setEnabled(bool(have) and ready)
@@ -5242,8 +5295,8 @@ class PPEDockWidget(QDockWidget):
             QMessageBox.warning(self, "PPE", "Could not load the zone settings: {}".format(err))
             return
         self.zone_blend_check.setChecked(bool(data.get("smooth_borders", True)))
-        n = int(data.get("crop_zones") or 0)
-        have = [row for row in (self.zone_info or {}).get("rows") or [] if not row.get("bare")]
+        n = int(data.get("zones") or 0)  # 4.15.1: zones on the map, bare ground included
+        have = (self.zone_info or {}).get("rows") or []
         if self._zones_shown() and len(have) == n:
             self.zone_rows_check.blockSignals(True)
             self.zone_rows_check.setChecked(bool(data.get("follow_rows")))
@@ -5322,6 +5375,26 @@ class PPEDockWidget(QDockWidget):
         """Run PPE again with (or without) zones; the result comes back to this tab."""
         self._zones_run = True
         self._emit_generate()
+
+    def _review_page(self, index):
+        """Show one Review sub-tab (the others are hidden, so the page is as tall as what it shows)."""
+        for k, page in enumerate(self.review_pages):
+            page.setVisible(k == index)
+        self._place_crop_card()
+
+    def _place_crop_card(self):
+        """The sliders of PPE's zones show on the Zones sub-tab, the areas you draw on the Crops sub-tab (they are
+        the same list underneath: zones replace drawn crops and the other way round)."""
+        if not hasattr(self, "crops_card"):
+            return
+        zones = any(row.get("zone") for row in self.crop_rows)
+        target = self.zones_layout if zones else self.crops_layout
+        if self.crops_card.parentWidget() is not target.parentWidget():
+            target.addWidget(self.crops_card)
+        self.crops_card_title.setText("Zone sliders" if zones else "Crops in this image (optional)")
+        self.add_crop_button.setVisible(not zones)
+        if hasattr(self, "crops_moved_note"):
+            self.crops_moved_note.setVisible(zones)
 
     # 4.15.0: check the mask with hand labels ------------------------------------------------------------------
     def _check_box(self):
@@ -5512,6 +5585,7 @@ class PPEDockWidget(QDockWidget):
         box.setSpacing(6)
         title = QLabel("Crops in this image (optional)")
         title.setObjectName("cardTitle")
+        self.crops_card_title = title
         box.addWidget(title)
         self.crops_note = QLabel(self._crops_hint())
         self.crops_note.setWordWrap(True)
@@ -5841,8 +5915,9 @@ class PPEDockWidget(QDockWidget):
         self.same_threshold.setChecked(False)
         self.same_threshold.setVisible(False)
         self.crop_progress.setVisible(False)
-        self.add_crop_button.setEnabled(False)
+        self.add_crop_button.setEnabled(bool((self.result or {}).get("vote_path")) and not self._busy)
         self.crops_note.setText(self._crops_hint())
+        self._place_crop_card()
         if remove_layer:
             try:
                 remove_role("crops")
@@ -6260,7 +6335,7 @@ class PPEDockWidget(QDockWidget):
             }.get(source, "")
             bare = any(z.get("bare") for z in zones)
             self.zonal_status.setText(
-                "✓ {}{} zones, palest to greenest{}. Each has its own slider under Crops in this image.".format(
+                "✓ {}{} zones, palest to greenest{}. Each has its own slider below.".format(
                     found + " → " if found else "", len(zones), " (last one: bare ground)" if bare else ""
                 )
                 if zones
@@ -6590,6 +6665,17 @@ class PPEDockWidget(QDockWidget):
             }
             QTabBar::tab:hover { color: #17473a; }
             QTabBar::tab:selected { color: #17613f; border-bottom: 2px solid #1d7550; font-weight: 700; }
+            QTabBar#reviewBar { background: #e8efeb; border-radius: 8px; }
+            QTabBar#reviewBar::tab {
+                padding: 6px 6px;
+                margin: 3px;
+                border: none;
+                border-radius: 6px;
+                color: #4f665b;
+                background: transparent;
+            }
+            QTabBar#reviewBar::tab:selected { background: #ffffff; color: #17613f; font-weight: 700; border: none; }
+            QTabBar#reviewBar::tab:hover:!selected { color: #17473a; }
 
             QSlider::groove:horizontal { height: 6px; border-radius: 3px; background: #dbe5df; }
             QSlider::sub-page:horizontal { background: #2c9367; border-radius: 3px; }

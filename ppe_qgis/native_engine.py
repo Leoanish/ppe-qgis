@@ -2077,7 +2077,9 @@ def detect_plots(valid, force=False, min_pixels=150):
 
 def _zone_names(k, what):
     """Zone names from the palest to the greenest, e.g. 'zone 1: palest plots'."""
-    if k == 2:
+    if k == 1:
+        tags = ("crop",)
+    elif k == 2:
         tags = ("palest", "greenest")
     elif k == 3:
         tags = ("palest", "middle", "greenest")
@@ -2138,6 +2140,10 @@ def detect_zones(gli, bright, valid, pixel_m, max_zones=4, min_gap=0.0, min_shar
         crop = ok
     vals = green[crop]
     best = None
+    if max_zones == 1 and has_bare:  # 4.15.1: one crop zone and bare ground
+        labels = np.where(crop, 1, 2).astype(np.int32)
+        labels[~valid] = 0
+        return labels, 1, True
     for k in range(max_zones, 1, -1):
         centers = _kmeans_1d(vals[:: max(1, vals.size // 50000)], k)
         if np.min(np.diff(centers)) < min_gap:
@@ -3701,7 +3707,14 @@ class NativePPEEngine:
                 if gl is not None:
                     plot_labels, plot_count, area_kind = gl, gk, "plot grid"
             if plot_labels is None:
-                zl, zk, has_bare = detect_zones(gli_2d, rgb_brightness(sample_2d), valid_2d, pix_m, max_zones=zone_n)
+                # 4.15.1: the number the user picks is the number on the map, bare ground included (it counts as
+                # one of them), so 3 zones = 2 crop zones + bare ground when the field has bare ground
+                bright_2d = rgb_brightness(sample_2d)
+                zl, zk, has_bare = detect_zones(gli_2d, bright_2d, valid_2d, pix_m, max_zones=zone_n)
+                if zl is not None and has_bare:
+                    zl2, zk2, bare2 = detect_zones(gli_2d, bright_2d, valid_2d, pix_m, max_zones=zone_n - 1)
+                    if zl2 is not None and bare2:
+                        zl, zk = zl2, zk2
             if zl is not None:
                 plot_labels, plot_count, area_kind = zl, zk + (1 if has_bare else 0), "zones"
                 bare_zone = zk + 1 if has_bare else 0
@@ -3867,7 +3880,7 @@ class NativePPEEngine:
             n_crop = plot_count - (1 if bare_zone else 0)
             names = _zone_names(n_crop, "area")
             if bare_zone:  # 4.14.2: bare ground is a zone too (own slider, own colour): no place is left zoneless
-                names = tuple(names) + ("zone {}: bare ground (roads, alleys, edges)".format(n_crop + 1),)
+                names = tuple(names) + ("zone {}: bare ground".format(n_crop + 1),)
             wkts = zone_outlines(
                 np.arange(plot_count + 1),
                 plot_labels,

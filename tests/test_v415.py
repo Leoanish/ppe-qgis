@@ -228,5 +228,32 @@ class CacheCleanUp(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class ZoneCount(unittest.TestCase):
+    """4.15.1: bare ground counts as one of the zones the user chose."""
+
+    def _field(self):
+        rng = np.random.default_rng(2)
+        H, W = 200, 300
+        gli = np.full((H, W), -0.01, np.float32)
+        bright = np.full((H, W), 0.7, np.float32) + rng.normal(0, 0.005, (H, W)).astype(np.float32)
+        for r in range(0, 150, 4):
+            bright[r: r + 2, :] -= 0.2
+        gli[:150, :150] = 0.12
+        gli[:150, 150:] = 0.0
+        return gli, bright, np.ones((H, W), bool)
+
+    def test_two_chosen_gives_one_crop_zone_and_bare(self):
+        from ppe_qgis.native_engine import detect_zones
+        gli, bright, ok = self._field()
+        labels, k, bare = detect_zones(gli, bright, ok, 0.25, max_zones=1)
+        self.assertEqual(k, 1)
+        self.assertTrue(bare)
+        self.assertEqual(set(np.unique(labels[ok]).tolist()) - {0}, {1, 2})
+
+    def test_one_crop_zone_name(self):
+        from ppe_qgis.native_engine import _zone_names
+        self.assertEqual(len(_zone_names(1, "area")), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
