@@ -1645,6 +1645,159 @@ def detect_zones(gli, bright, valid, pixel_m, max_zones=4, min_gap=0.0, min_shar
     return labels, k, has_bare
 
 
+GRID_CELL_M = 0.4  # the plot finder works on cells of at least 40 cm, so crop rows (< 1 m apart) blur away
+
+
+def _grid_dips(G, ok, axis, win, smooth):
+    """Alley cells along one axis of the rotated frame: in bands `win` cells wide (half overlapping), the mean
+    greenness across the band dips well below the greenness on both sides (an alley is a narrow straight line of
+    bare soil between plots)."""
+    out = np.zeros(G.shape, bool)
+    size = G.shape[0] if axis == 0 else G.shape[1]
+    span = G.shape[1] if axis == 0 else G.shape[0]
+    for s0 in range(0, span, max(1, win // 2)):
+        sl = (slice(None), slice(s0, s0 + win)) if axis == 0 else (slice(s0, s0 + win), slice(None))
+        g_, o_ = G[sl], ok[sl]
+        n = o_.sum(1 if axis == 0 else 0)
+        good = n >= 0.6 * min(win, o_.shape[1 if axis == 0 else 0])
+        if good.sum() < 4 * smooth:
+            continue
+        with np.errstate(all="ignore"):
+            p = np.where(good, np.where(o_, g_, 0.0).sum(axis=1 if axis == 0 else 0) / np.maximum(n, 1), np.nan)
+        # an alley is lower than BOTH sides (1.5 to 4 m away); the edge of a wide pale strip is not
+        near = max(2, smooth * 3 // 8)
+        pad = np.pad(p, smooth, mode="edge")
+        left = np.stack([pad[smooth - k: smooth - k + size] for k in range(near, smooth + 1)])
+        right = np.stack([pad[smooth + k: smooth + k + size] for k in range(near, smooth + 1)])
+        with np.errstate(all="ignore"):
+            dip = np.fmin(np.nanmedian(left, 0), np.nanmedian(right, 0)) - p
+        dv = dip[np.isfinite(dip)]
+        if dv.size < 10:
+            continue
+        hit = good & (dip > max(0.03, 4.0 * float(np.median(np.abs(dv)))))
+        out[sl] |= (hit[:, None] if axis == 0 else hit[None, :]) & o_
+    return out
+
+
+def _extend_runs(lines, stop, area, min_run, max_len):
+    """Alley segments (runs along axis 1) found in some bands only are carried on along their own line, through
+    the crop area, until a cross alley or the field edge (at most max_len cells)."""
+    out = lines.copy()
+    for y in np.nonzero(lines.any(1))[0]:
+        xs = np.nonzero(lines[y])[0]
+        cut = np.nonzero(np.diff(xs) > 1)[0]
+        for a, e in zip(np.r_[xs[0], xs[cut + 1]], np.r_[xs[cut], xs[-1]]):
+            if e - a + 1 < min_run:
+                continue
+            for step, x in ((-1, a - 1), (1, e + 1)):
+                k = 0
+                while 0 <= x < lines.shape[1] and k < max_len and area[y, x] and not stop[y, x]:
+                    out[y, x] = True
+                    x += step
+                    k += 1
+    return out
+
+
+def detect_plot_grid(gli, bright, valid, pixel_m, min_plots=6):
+    """4.14.1: the plots of a whole-field image (not cut into plots), found from the straight alleys of bare
+    soil between them. The row direction comes from the greenness gradients; in a frame turned to it, alleys
+    are dips of greenness along and across the rows. Returns (labels, count) on the sample grid, with labels
+    1..count reaching a few cells into the alleys, or (None, 0) when no plot grid is found."""
+    f = max(1, int(math.ceil(GRID_CELL_M / max(pixel_m, 1e-6) - 1e-6)))
+    H0, W0 = valid.shape
+    if f > 1:
+        h, w = H0 // f, W0 // f
+        if h < 20 or w < 20:
+            return None, 0
+
+        def coarse(a):
+            return a[: h * f, : w * f].reshape(h, f, w, f).mean(axis=(1, 3))
+
+        share = coarse(valid.astype(np.float32))
+        g_c = coarse(np.where(valid, gli, 0.0)) / np.maximum(share, 1e-6)
+        b_c = coarse(np.where(valid, bright, 0.0)) / np.maximum(share, 1e-6)
+        gli, bright, valid = g_c, b_c, share >= 0.5
+    pix = pixel_m * f
+    valid = valid & np.isfinite(gli) & np.isfinite(bright)
+    H, W = valid.shape
+    if valid.sum() < 2000:
+        return None, 0
+    win, smooth = int(round(20.0 / pix)), int(round(4.0 / pix))
+    if min(H, W) < 2 * win or smooth < 2:
+        return None, 0  # the image is too small to hold several plots
+    g0 = np.where(valid, gli, 0.0).astype(np.float64)
+    gy, gx = np.gradient(g0)
+    m = valid & np.isfinite(gx) & np.isfinite(gy)
+    jxx, jyy, jxy = float((gx[m] ** 2).sum()), float((gy[m] ** 2).sum()), float((gx[m] * gy[m]).sum())
+    ang = 0.5 * math.degrees(math.atan2(2 * jxy, jxx - jyy)) + 90.0  # rows run across the strongest gradients
+    ang = (ang + 45.0) % 90.0 - 45.0  # the grid has two directions: use the one nearer the image axes
+    s, c = math.sin(math.radians(ang)), math.cos(math.radians(ang))
+    D = int(math.ceil(math.hypot(H, W)))
+    v, u = np.mgrid[0:D, 0:D].astype(np.float32) - D / 2.0
+    xi = np.round(u * c - v * s + W / 2.0).astype(np.int32)
+    yi = np.round(u * s + v * c + H / 2.0).astype(np.int32)
+    inside = (xi >= 0) & (xi < W) & (yi >= 0) & (yi < H)
+    xi, yi = xi.clip(0, W - 1), yi.clip(0, H - 1)
+    ok = inside & valid[yi, xi]
+    G = np.where(ok, gli[yi, xi], np.nan).astype(np.float32)
+    # crop area: crop rows make brightness change within a metre, bare ground is smooth (as in detect_zones)
+    wv = valid.astype(np.float64)
+    t = max(3, int(round(1.0 / pix)) | 1)
+    n1 = np.maximum(_box_mean(wv, t), 1e-6)
+    bb = np.where(valid, bright, 0.0).astype(np.float64)
+    mb = _box_mean(bb, t) / n1
+    cv = np.sqrt(np.maximum(_box_mean(bb * bb, t) / n1 - mb * mb, 0.0)) / np.maximum(mb, 1e-6)
+    z = max(3, int(round(3.0 / pix)) | 1)
+    texture = _box_mean(np.where(valid, cv, 0.0), z) / np.maximum(_box_mean(wv, z), 1e-6)
+    cut = otsu(texture[valid])
+    crop = valid & (texture >= cut) if np.isfinite(cut) else valid.copy()
+    C = ok & crop[yi, xi]
+    across = _grid_dips(G, ok, 0, win, smooth)
+    along = _grid_dips(G, ok, 1, win, smooth)
+    max_len, min_run = int(round(30.0 / pix)), max(3, int(round(6.0 / pix)))
+    lines = _extend_runs(across, along, C, min_run, max_len) | _extend_runs(along.T, across.T, C.T, min_run, max_len).T
+    alley = np.zeros((H, W), bool)
+    alley[yi[lines & ok], xi[lines & ok]] = True
+    grown = alley.copy()  # close one-cell gaps left by the rotation
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            grown |= np.roll(np.roll(alley, dy, 0), dx, 1)
+    lab, n = _label_pieces(crop & ~grown)
+    if n < 2:
+        return None, 0
+    sizes = np.bincount(lab.ravel(), minlength=n + 1).astype(np.int64)
+    sizes[0] = 0
+    big = sizes >= (6.0 / pix) ** 2  # a plot is at least about 6 m x 6 m
+    k = int(big.sum())
+    if k < min_plots or sizes[big].sum() < 0.5 * crop.sum():
+        return None, 0
+    # the plots must come from the alleys: without them the crop area would not fall into (nearly) as many pieces
+    lab0, n0 = _label_pieces(crop)
+    sizes0 = np.bincount(lab0.ravel(), minlength=n0 + 1)[1:]
+    if k < int((sizes0 >= (6.0 / pix) ** 2).sum()) + min_plots - 2:
+        return None, 0
+    new = np.zeros(n + 1, np.int32)
+    new[np.nonzero(big)[0]] = np.arange(1, k + 1, dtype=np.int32)
+    labels = new[lab]
+    for _ in range(3):  # reach into the alleys, so their pixels find a plot
+        g2 = labels.copy()
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                sh = np.roll(np.roll(labels, dy, 0), dx, 1)
+                take = (g2 == 0) & (sh > 0) & valid
+                g2[take] = sh[take]
+        labels = g2
+    if f > 1:
+        full = np.zeros((H0, W0), np.int32)
+        full[: H * f, : W * f] = np.repeat(np.repeat(labels, f, 0), f, 1)
+        if H * f < H0:
+            full[H * f:, :] = full[H * f - 1: H * f, :]
+        if W * f < W0:
+            full[:, W * f:] = full[:, W * f - 1: W * f]
+        labels = full
+    return labels, k
+
+
 def plot_labels_from_file(path, layer_name, raster_wkt, gt, width, height, s_rows, s_cols):
     """4.14.0: the plots of a plot-boundary file on the sample grid (labels 1..n in file order; where plots
     overlap the later one wins) and their outlines in image coordinates."""
@@ -2910,7 +3063,15 @@ class NativePPEEngine:
             pix_m = abs(gt0[1]) * self.width / float(max(1, valid_2d.shape[1]))
             with np.errstate(all="ignore"):
                 gli_2d = np.asarray(compute_vi("gli", sample_2d), dtype=np.float32)
-            zl, zk, has_bare = detect_zones(gli_2d, rgb_brightness(sample_2d), valid_2d, pix_m, max_zones=zone_n)
+            # 4.14.1: first look for plots (straight alleys of bare soil between them); plots found are
+            # fitted one by one and grouped into zones, as with a plot file
+            zl = None
+            if str(cfg.get("find_plots", "on")).lower() not in ("off", "false", "no", "0"):
+                gl, gk = detect_plot_grid(gli_2d, rgb_brightness(sample_2d), valid_2d, pix_m)
+                if gl is not None:
+                    plot_labels, plot_count, area_kind = gl, gk, "plot grid"
+            if plot_labels is None:
+                zl, zk, has_bare = detect_zones(gli_2d, rgb_brightness(sample_2d), valid_2d, pix_m, max_zones=zone_n)
             if zl is not None:
                 plot_labels, plot_count, area_kind = zl, zk + (1 if has_bare else 0), "zones"
                 bare_zone = zk + 1 if has_bare else 0
@@ -2982,12 +3143,17 @@ class NativePPEEngine:
                         "{} plots from the plot file: thresholds and ground brightness are fitted plot by plot."
                         if area_kind == "plot file"
                         else (
-                            "The field has {} kinds of areas that look different (bare ground told apart by its smooth"
-                            " texture): thresholds and ground brightness are fitted zone by zone."
-                            if area_kind == "zones"
-                            else "The field has {} kinds of areas that look different (from closed canopy to small"
-                            " plants"
-                            " or bare ground): thresholds and ground brightness are fitted zone by zone."
+                            "PPE found {} plots from the alleys between them: thresholds and ground brightness are"
+                            " fitted plot by plot."
+                            if area_kind == "plot grid"
+                            else (
+                                "The field has {} kinds of areas that look different (bare ground told apart by its"
+                                " smooth texture): thresholds and ground brightness are fitted zone by zone."
+                                if area_kind == "zones"
+                                else "The field has {} kinds of areas that look different (from closed canopy to small"
+                                " plants"
+                                " or bare ground): thresholds and ground brightness are fitted zone by zone."
+                            )
                         )
                     )
                 ).format(plot_count)

@@ -1,6 +1,7 @@
 """QGIS raster loading and lightweight threshold rendering."""
 
 import logging
+import math
 import csv
 import os
 from html import escape as _html_escape
@@ -394,18 +395,51 @@ def style_bright_rejection(layer, opacity=0.72):
     layer.triggerRepaint()
 
 
-def zoom_to_layer(iface, layer):
-    """Zoom the map to a layer, in the map's own coordinate system (the project may use another one,
-    e.g. after an image from a different UTM zone)."""
+def _finite_extent(extent):
+    try:
+        values = (extent.xMinimum(), extent.yMinimum(), extent.xMaximum(), extent.yMaximum())
+    except Exception:
+        return False
+    return all(math.isfinite(v) for v in values) and not extent.isEmpty() and extent.width() > 0
+
+
+def zoom_to_layer(iface, layer, keep_view=False):
+    """Bring a layer into view, in the map's own coordinate system (the project may use another one,
+    e.g. after an image from a different UTM zone). 4.14.1: when the image's coordinate system cannot be
+    converted to the map's (an unnamed Pix4D system, or a project with none), the map switches to the
+    image's system, so the result is never drawn off-screen. keep_view: keep the user's view when it
+    already shows part of the layer (a rerun of the same image)."""
+    if layer is None:
+        return
     canvas = iface.mapCanvas()
+    project = QgsProject.instance()
+    crs = layer.crs()
+    if crs.isValid() and not project.crs().isValid():
+        project.setCrs(crs)
     try:
         extent = canvas.mapSettings().layerExtentToOutputExtent(layer, layer.extent())
     except Exception:
+        extent = None
+    if extent is None or not _finite_extent(extent):
+        if crs.isValid() and project.crs() != crs:
+            project.setCrs(crs)
         extent = layer.extent()
-    canvas.setExtent(extent)
+    if not _finite_extent(extent):
+        return
+    try:
+        current = canvas.extent()
+        shows_it = current.intersects(extent) if _finite_extent(current) else False
+        far_out = shows_it and current.width() * current.height() > 25.0 * extent.width() * extent.height()
+        if keep_view and shows_it and not far_out:
+            canvas.refresh()
+            return
+    except Exception:
+        _LOG.debug("PPE: ignored error", exc_info=True)
+    canvas.setExtent(extent.buffered(0.02 * max(extent.width(), extent.height())))
+    canvas.refresh()
 
 
-def load_result_layers(iface, result, threshold=0.5):
+def load_result_layers(iface, result, threshold=0.5, keep_view=False):
     remove_previous_layers(keep=("plots", "crops"))  # plot and crop outlines stay on the map across runs
     group = _project_group()
     rgb_path, rgb_bands = prepare_rgb_source(result)
@@ -416,8 +450,7 @@ def load_result_layers(iface, result, threshold=0.5):
     votes = _add_raster(result.get("vote_path"), "PPE · Live threshold preview", "votes", group, True)
     style_vote_threshold(votes, threshold)
     if rgb is not None:
-        zoom_to_layer(iface, rgb)
-        iface.mapCanvas().refresh()
+        zoom_to_layer(iface, rgb, keep_view=keep_view)
     # Guard diagnostics (bright-neutral, shadow, algae rejection rasters) stay in the run folder
     # only; they are not added to the map, so the Layers panel holds just image, preview and mask.
     _raise_role("crops")
@@ -434,8 +467,7 @@ def load_import_layer(iface, result):
     style_rgb(rgb, rgb_bands, result.get("display_stretch") if not result.get("rgb_path") else None)
     raise_plot_layer()
     if rgb is not None:
-        zoom_to_layer(iface, rgb)
-        iface.mapCanvas().refresh()
+        zoom_to_layer(iface, rgb, keep_view=True)  # a rerun keeps the user's view; a new place is zoomed to
     return rgb
 
 
@@ -452,6 +484,14 @@ def replace_applied_mask(result, layers):
             _LOG.debug("PPE: ignored error", exc_info=True)
     style_plant_mask(mask)
     layers["mask"] = mask
+    if mask is not None:  # 4.14.1: the finalized mask is always on screen (the user's view is kept if it shows it)
+        try:
+            from qgis.utils import iface as _iface
+
+            if _iface is not None:
+                zoom_to_layer(_iface, mask, keep_view=True)
+        except Exception:
+            _LOG.debug("PPE: ignored error", exc_info=True)
     for role in ("pale", "crops"):
         _raise_role(role)
     raise_plot_layer()

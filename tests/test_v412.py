@@ -402,3 +402,61 @@ class TestV4140(unittest.TestCase):
         self.assertTrue(bare)
         self.assertEqual(int(np.median(labels[180:, :])), 3)  # bare ground is its own zone (no darkness there)
         self.assertNotEqual(int(np.median(labels[50:100, 20:120])), int(np.median(labels[50:100, 180:280])))
+
+
+def _grid_field(alleys=True, size=(400, 560), pix=0.45, angle=6.0, seed=3):
+    """A whole field seen from above: crop rows 0.9 m apart, plots 10 m x 25 m, 1.8 m bare alleys between them."""
+    rng = np.random.default_rng(seed)
+    h, w = size
+    y, x = np.mgrid[0:h, 0:w].astype(np.float64) * pix
+    a = np.radians(angle)
+    u = x * np.cos(a) + y * np.sin(a)  # along the rows
+    v = -x * np.sin(a) + y * np.cos(a)  # across the rows
+    # crop rows 0.9 m apart are finer than these cells: they show as canopy texture (noise)
+    row = rng.uniform(0, 1, (h, w)) if pix > 0.3 else 0.5 + 0.5 * np.cos(2 * np.pi * v / 0.9)
+    gli = 0.03 + 0.12 * row + rng.normal(0, 0.02, (h, w))
+    pale = np.floor(v / 11.8) % 3 == 1  # every third strip of plots is pale
+    gli[pale] = 0.0 + 0.04 * row[pale] + rng.normal(0, 0.02, pale.sum())
+    if alleys:
+        alley = ((v % 11.8) < 1.8) | ((u % 26.8) < 1.8)
+        gli[alley] = -0.08 + rng.normal(0, 0.01, alley.sum())
+    bright = 0.45 - 0.6 * gli + rng.normal(0, 0.03, (h, w))
+    return gli.astype(np.float32), bright.astype(np.float32), np.ones((h, w), bool)
+
+
+class TestV4141(unittest.TestCase):
+    def test_plot_grid_found(self):
+        from ppe_qgis.native_engine import detect_plot_grid
+
+        gli, bright, valid = _grid_field()
+        labels, count = detect_plot_grid(gli, bright, valid, 0.45)
+        self.assertIsNotNone(labels)
+        self.assertGreaterEqual(count, 30)  # about 7 x 9 whole and part plots
+        self.assertEqual(labels.shape, gli.shape)
+        # a plot does not cross an alley: the two sides of an across-row alley are different plots
+        self.assertGreater(len(np.unique(labels[labels > 0])), 30)
+
+    def test_no_alleys_no_plots(self):
+        from ppe_qgis.native_engine import detect_plot_grid
+
+        gli, bright, valid = _grid_field(alleys=False)
+        labels, count = detect_plot_grid(gli, bright, valid, 0.45)
+        self.assertTrue(labels is None or count < 6)
+
+    def test_small_or_fine_image_no_plots(self):
+        from ppe_qgis.native_engine import detect_plot_grid
+
+        gli, bright, valid = _grid_field(size=(40, 56))  # 18 m x 25 m: one plot at most
+        self.assertEqual(detect_plot_grid(gli, bright, valid, 0.45)[1], 0)
+        # 2 cm pixels over a few metres (close-up image): crop rows must never be taken for alleys
+        gli, bright, valid = _grid_field(size=(300, 400), pix=0.02)
+        self.assertEqual(detect_plot_grid(gli, bright, valid, 0.02)[1], 0)
+
+    def test_fine_pixels_coarsened(self):
+        from ppe_qgis.native_engine import detect_plot_grid
+
+        gli, bright, valid = _grid_field(size=(800, 1120), pix=0.225)
+        labels, count = detect_plot_grid(gli, bright, valid, 0.225)
+        self.assertIsNotNone(labels)
+        self.assertEqual(labels.shape, gli.shape)
+        self.assertGreaterEqual(count, 30)

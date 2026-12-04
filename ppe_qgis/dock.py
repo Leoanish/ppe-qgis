@@ -327,6 +327,7 @@ class PPEDockWidget(QDockWidget):
     reset_requested = pyqtSignal()
     zones_requested = pyqtSignal(dict)  # prepare the crop areas (outlines -> crop raster + preview)
     zones_cleared = pyqtSignal()  # back to one threshold for the whole image
+    restore_requested = pyqtSignal(dict)  # 4.14.1: show an earlier result again (undo zones, no rerun)
     crop_preview_changed = pyqtSignal()  # a crop slider moved
     pale_layer_toggled = pyqtSignal(bool)  # show / hide the pale-plant layer on the map
     batch_run_requested = pyqtSignal(dict)  # run every image of a folder
@@ -3748,6 +3749,7 @@ class PPEDockWidget(QDockWidget):
             self._set_locked(False)
         self._show_weeds_status("")
         self.result = {}
+        self._one_threshold_result = None
         self.curve_points = []
         self._update_label_source()
         self.pale_frame.setVisible(False)
@@ -4640,6 +4642,7 @@ class PPEDockWidget(QDockWidget):
             "zonal_check",
             "zone_count",
             "zone_button",
+            "zone_undo_button",
         ):
             if hasattr(self, name):
                 widgets.append(getattr(self, name))
@@ -4939,10 +4942,14 @@ class PPEDockWidget(QDockWidget):
         title.setObjectName("cardTitle")
         box.addWidget(title)
         hint = QLabel(
-            "Try this if parts of the field are masked badly, e.g. pale plots next to green plots. PPE groups plots "
-            "that look alike (or, without plots, areas that look alike) into zones, fits each zone on its own and "
-            "gives every zone its own slider under Crops in this image. More zones = finer control. It runs PPE "
-            "once more."
+            "Try this if part of the field is masked badly, e.g. pale plots next to green ones. "
+            "PPE finds the plots itself from the bare alleys between them (or uses your plot file) and fits each "
+            "plot on its own. "
+            "Plots that look alike are grouped into zones, and each zone gets its own slider under Crops in this "
+            "image. "
+            "No plot layout (e.g. no alleys)? PPE groups areas that look alike instead; bare roads stay soil. "
+            "More zones give finer control; it takes one more run (about 10 s on a large field). "
+            "Untick Use zones to undo at once: the earlier result comes back with no rerun."
         )
         hint.setWordWrap(True)
         hint.setObjectName("ppeHint")
@@ -4962,14 +4969,20 @@ class PPEDockWidget(QDockWidget):
         line.addStretch(1)
         line.addWidget(self.zone_button)
         box.addLayout(line)
+        self.zone_undo_button = QPushButton("↺ Back to one threshold")
+        self.zone_undo_button.setProperty("secondary", True)
+        self.zone_undo_button.setToolTip("Undo the zones: the result from before them comes back at once")
+        self.zone_undo_button.setVisible(False)
+        box.addWidget(self.zone_undo_button)
         self.zonal_status = QLabel("")
         self.zonal_status.setWordWrap(True)
         self.zonal_status.setObjectName("ppeHint")
         self.zonal_status.setVisible(False)
         box.addWidget(self.zonal_status)
-        self.zonal_check.toggled.connect(self._zonal_controls)
+        self.zonal_check.toggled.connect(self._zonal_toggled)
         self.zone_count.valueChanged.connect(self._zonal_controls)
         self.zone_button.clicked.connect(self._make_zones)
+        self.zone_undo_button.clicked.connect(self._undo_zones)
         self._zonal_controls()
         return frame
 
@@ -4979,17 +4992,43 @@ class PPEDockWidget(QDockWidget):
     def _zonal_controls(self, *_args):
         on = self.zonal_check.isChecked()
         have = self._zones_in_result()
-        ready = bool((self.result or {}).get("vote_path")) and not self._busy
+        ready = bool((self.result or {}).get("vote_path")) and not self._busy and not self._locked()
         self.zone_count.setEnabled(on and ready)
-        if on:
-            self.zone_button.setText("Make {} zones".format(self.zone_count.value()))
-            self.zone_button.setEnabled(ready and have != self.zone_count.value())
-            self.zone_button.setVisible(True)
-        else:
-            self.zone_button.setText("Back to one threshold")
-            self.zone_button.setEnabled(ready)
-            self.zone_button.setVisible(bool(have))
+        self.zone_button.setText(("Remake with {} zones" if have else "Make {} zones").format(self.zone_count.value()))
+        self.zone_button.setVisible(on)
+        self.zone_button.setEnabled(on and ready and have != self.zone_count.value())
+        # 4.14.1: undo is always one visible click while zones are on the map
+        self.zone_undo_button.setVisible(bool(have))
+        self.zone_undo_button.setEnabled(bool(have) and ready)
         self.zonal_check.setEnabled(ready)
+
+    def _zonal_toggled(self, on):
+        """Ticking only shows the zone controls; unticking while zones are shown undoes them."""
+        if not on and self._zones_in_result() and not self._busy:
+            self._undo_zones()
+            return
+        self._zonal_controls()
+
+    def _undo_zones(self):
+        """4.14.1: back to one threshold. The result from before the zones is shown again at once (no rerun);
+        if it is gone (another image, files deleted), PPE runs once more without zones."""
+        if self._busy:
+            return
+        self.zonal_check.blockSignals(True)
+        self.zonal_check.setChecked(False)
+        self.zonal_check.blockSignals(False)
+        before = getattr(self, "_one_threshold_result", None) or {}
+        if before.get("vote_path") and os.path.exists(before["vote_path"]):
+            self.append_log("Zones undone: back to one threshold (the result from before the zones).")
+            self._zones_run = True
+            self.restore_requested.emit(dict(before))
+            return
+        self._make_zones()
+
+    def restore_failed(self):
+        """The earlier result could not be shown again: run PPE once more without zones."""
+        self._one_threshold_result = None
+        self._make_zones()
 
     def _make_zones(self):
         """Run PPE again with (or without) zones; the result comes back to this tab."""
@@ -5558,6 +5597,8 @@ class PPEDockWidget(QDockWidget):
         for code in self.finding_rows:
             self.set_finding_state(code, None)
         self.result = dict(result)
+        if not result.get("zones"):  # 4.14.1: kept so zones can be undone at once
+            self._one_threshold_result = dict(result)
         self._refresh_weeds_status()
         self._update_label_source()
         self.curve_points = list(curve_points)
@@ -5676,9 +5717,16 @@ class PPEDockWidget(QDockWidget):
         if hasattr(self, "zonal_status"):
             zones = result.get("zones") or []
             self.zonal_status.setVisible(bool(zones) or self.zonal_check.isChecked())
+            source = result.get("plot_source")
+            found = {
+                "plot grid": "PPE found {} plots from the alleys".format(result.get("plots_fitted", 0)),
+                "plot file": "{} plots from your plot file".format(result.get("plots_fitted", 0)),
+                "plots": "{} plots (image cut into plots)".format(result.get("plots_fitted", 0)),
+                "zones": "no plot layout found, so areas that look alike",
+            }.get(source, "")
             self.zonal_status.setText(
-                "✓ {} zones: {}. Each has its own slider under Crops in this image.".format(
-                    len(zones), ", ".join(z["name"].split(": ", 1)[-1] for z in zones)
+                "✓ {}{} zones, palest to greenest. Each has its own slider under Crops in this image.".format(
+                    found + " → " if found else "", len(zones)
                 )
                 if zones
                 else ("No zones: the field looks the same everywhere." if self.zonal_check.isChecked() else "")

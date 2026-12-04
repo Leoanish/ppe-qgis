@@ -98,6 +98,7 @@ class PPEPlugin:
         self.dock.cancel_requested.connect(self.runner.cancel)
         self.dock.preview_requested.connect(self._start_preview)
         self.dock.reset_requested.connect(self._reset_layers)
+        self.dock.restore_requested.connect(self._restore_result)
         self.dock.zones_requested.connect(self._start_zones)
         self.dock.zones_cleared.connect(self._zones_cleared)
         self.dock.pale_layer_toggled.connect(self._pale_layer_toggled)
@@ -313,6 +314,46 @@ class PPEPlugin:
         self.dock.batch_opened(entry, payload.get("choice"))
         self._refresh_preview()  # the user stays on the tab they opened it from (tab 6 or tab 3)
 
+    def _same_image(self, result):
+        """True when this result is of the image already on the map (a rerun: zones, undo, new settings)."""
+        key = tuple(result.get("rgb_sources") or ()) or (result.get("rgb_path"),)
+        same = key == getattr(self, "_view_image", None)
+        self._view_image = key
+        return same
+
+    def _zoom_later(self, keep_view):
+        """Zoom again once QGIS has settled the new layers (the first zoom can land before the map's
+        coordinate system is set), so a finished mask is always on screen without zooming by hand."""
+        layer = self.layers.get("votes") or self.layers.get("rgb")
+        if layer is None:
+            return
+        layer_id = layer.id()
+
+        def go():
+            live = QgsProject.instance().mapLayer(layer_id)
+            if live is not None:
+                zoom_to_layer(self.iface, live, keep_view=keep_view)
+
+        QTimer.singleShot(150, go)
+
+    def _restore_result(self, result):
+        """4.14.1: show an earlier result of this image again (undo zones) without running PPE."""
+        aligned, _detail = validate_aligned([result.get("rgb_path"), result.get("vote_path")])
+        if not aligned:
+            self.dock.restore_failed()
+            return
+        self.current_action = "run"
+        curve = read_curve(result.get("curve_path"))
+        with self._own_changes():
+            self.layers = load_result_layers(self.iface, result, float(result.get("threshold", 0.5)), keep_view=True)
+        if self.layers.get("votes") is None:
+            self.dock.restore_failed()
+            return
+        self._zoom_later(True)
+        self.dock.set_results(result, curve)
+        self._refresh_preview()
+        self._message("Zones undone: back to one threshold.", Qgis.MessageLevel.Info)
+
     def _start_apply(self, config):
         self.current_action = "apply"
         self.dock.set_running(True, "apply")
@@ -464,11 +505,13 @@ class PPEPlugin:
             " pixel size."
         )
         curve = read_curve(result.get("curve_path"))
+        same = self._same_image(result)
         with self._own_changes():
-            self.layers = load_result_layers(self.iface, result, float(result.get("threshold", 0.5)))
+            self.layers = load_result_layers(self.iface, result, float(result.get("threshold", 0.5)), keep_view=same)
         if self.layers.get("votes") is None:
             self._job_failed("PPE completed, but QGIS could not load the vote-fraction raster.")
             return
+        self._zoom_later(same)
         self.dock.set_results(result, curve)
         self.dock.tabs.setCurrentIndex(2)
         self._start_weeds(result)  # weeds (when pending) and map overviews, in the background
