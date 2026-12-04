@@ -354,3 +354,51 @@ class TestV4130(unittest.TestCase):
             self.assertLess(float((new[pale][~stems] >= 0.5).mean()), 0.25)  # and the soil stays soil
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestV4140(unittest.TestCase):
+    def test_zones_only_when_asked(self):
+        from ppe_qgis.native_engine import NativePPEEngine
+
+        tmp = tempfile.mkdtemp()
+        try:
+            path = _plot_cut_rgb(os.path.join(tmp, "plots.tif"), green_plots=(0, 2, 4), n=8)
+            out = {}
+            for n in (0, 3):
+                out[n] = NativePPEEngine().run(
+                    {
+                        "source_mode": "stacked",
+                        "stacked_path": path,
+                        "output_dir": os.path.join(tmp, str(n)),
+                        "work_dir": os.path.join(tmp, str(n)),
+                        "weeds": False,
+                        "zones": n,
+                    }
+                )
+            self.assertEqual(out[0]["zones"], [])
+            self.assertEqual(len(out[3]["zones"]), 3)
+            self.assertTrue(all(z["wkt"].startswith("MULTIPOLYGON") for z in out[3]["zones"]))
+            self.assertEqual(sum(z["plots"] for z in out[3]["zones"]), 8)
+            # the zones only add sliders: with plots the vote is the same
+            a = gdal.Open(out[0]["vote_path"]).ReadAsArray()
+            b = gdal.Open(out[3]["vote_path"]).ReadAsArray()
+            self.assertTrue(np.array_equal(a, b))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_whole_field_zones_leave_bare_ground_out(self):
+        from ppe_qgis.native_engine import detect_zones
+
+        rng = np.random.default_rng(2)
+        H, W = 200, 300
+        gli = np.full((H, W), -0.01, np.float32)
+        bright = np.full((H, W), 0.7, np.float32) + rng.normal(0, 0.005, (H, W)).astype(np.float32)  # smooth bare
+        for r in range(0, 150, 4):  # crop rows in the top 150 rows: texture
+            bright[r: r + 2, :] -= 0.2
+        gli[:150, :150] = 0.12  # green half of the crop
+        gli[:150, 150:] = 0.0  # pale half
+        labels, k, bare = detect_zones(gli, bright, np.ones((H, W), bool), 0.25, max_zones=2)
+        self.assertEqual(k, 2)
+        self.assertTrue(bare)
+        self.assertEqual(int(np.median(labels[180:, :])), 3)  # bare ground is its own zone (no darkness there)
+        self.assertNotEqual(int(np.median(labels[50:100, 20:120])), int(np.median(labels[50:100, 180:280])))

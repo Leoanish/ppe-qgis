@@ -1564,6 +1564,188 @@ def detect_plots(valid, force=False, min_pixels=150):
     return labels, k
 
 
+def _zone_names(k, what):
+    """Zone names from the palest to the greenest, e.g. 'zone 1: palest plots'."""
+    if k == 2:
+        tags = ("palest", "greenest")
+    elif k == 3:
+        tags = ("palest", "middle", "greenest")
+    else:
+        tags = ("palest",) + tuple("level {}".format(i) for i in range(2, k)) + ("greenest",)
+    return tuple("zone {}: {} {}".format(i + 1, t, what) for i, t in enumerate(tags))
+
+
+def _kmeans_1d(x, k, iters=50):
+    centers = np.percentile(x, np.linspace(10, 90, k))
+    for _ in range(iters):
+        lab = np.argmin(np.abs(x[:, None] - centers[None, :]), axis=1)
+        new = np.array([x[lab == j].mean() if (lab == j).any() else centers[j] for j in range(k)])
+        if np.allclose(new, centers):
+            break
+        centers = new
+    return np.sort(centers)
+
+
+def _box_mean(a, size):
+    """Mean over a size x size window (separable, edges padded by reflection); no SciPy needed."""
+    size = max(1, int(size))
+    if size == 1:
+        return a
+    pad = size // 2
+    k = np.ones(size) / size
+    b = np.pad(a, pad, mode="reflect")
+    b = np.apply_along_axis(lambda r: np.convolve(r, k, mode="valid"), 1, b)
+    b = np.apply_along_axis(lambda c: np.convolve(c, k, mode="valid"), 0, b)
+    return b[: a.shape[0], : a.shape[1]]
+
+
+def detect_zones(gli, bright, valid, pixel_m, max_zones=4, min_gap=0.0, min_share=0.02):
+    """4.14.0: areas of a whole field (not cut into plots) that look different. First the crop area is told
+    from bare ground (roads, alleys, field edges) by its texture: crop rows make the brightness change
+    within a metre, bare ground is smooth. Inside the crop area, 2 or 3 zones by greenness averaged over
+    about 3 m (closed canopy, small plants, pale plants). Returns (labels, k, bare): labels 1..k are the
+    crop zones, k+1 is bare ground; or (None, 0, False) when the crop area looks the same everywhere."""
+    ok = valid & np.isfinite(gli) & np.isfinite(bright)
+    if ok.sum() < 2000:
+        return None, 0, False
+    w = ok.astype(np.float64)
+    t = max(3, int(round(1.0 / max(pixel_m, 1e-6))) | 1)  # about 1 m
+    b = np.where(ok, bright, 0.0).astype(np.float64)
+    n1 = np.maximum(_box_mean(w, t), 1e-6)
+    m = _box_mean(b, t) / n1
+    sd = np.sqrt(np.maximum(_box_mean(b * b, t) / n1 - m * m, 0.0))
+    cv = sd / np.maximum(m, 1e-6)
+    z = max(3, int(round(3.0 / max(pixel_m, 1e-6))) | 1)  # about 3 m
+    n3 = np.maximum(_box_mean(w, z), 1e-6)
+    texture = _box_mean(np.where(ok, cv, 0.0), z) / n3
+    green = _box_mean(np.where(ok, gli, 0.0).astype(np.float64), z) / n3
+    cut = otsu(texture[ok])
+    crop = ok & (texture >= cut) if np.isfinite(cut) else ok.copy()
+    bare_share = 1.0 - crop.sum() / float(ok.sum())
+    has_bare = bare_share >= 0.05 and crop.sum() >= 1000
+    if not has_bare:
+        crop = ok
+    vals = green[crop]
+    best = None
+    for k in range(max_zones, 1, -1):
+        centers = _kmeans_1d(vals[:: max(1, vals.size // 50000)], k)
+        if np.min(np.diff(centers)) < min_gap:
+            continue
+        lab = np.argmin(np.abs(green[..., None] - centers[None, None, :]), axis=2) + 1
+        shares = np.bincount(lab[crop], minlength=k + 1)[1:] / float(crop.sum())
+        if shares.min() < min_share:
+            continue
+        best = (lab.astype(np.int32), k)
+        break
+    if best is None:
+        return None, 0, False
+    labels, k = best
+    labels[~crop] = k + 1 if has_bare else 0
+    labels[~valid] = 0
+    return labels, k, has_bare
+
+
+def plot_labels_from_file(path, layer_name, raster_wkt, gt, width, height, s_rows, s_cols):
+    """4.14.0: the plots of a plot-boundary file on the sample grid (labels 1..n in file order; where plots
+    overlap the later one wins) and their outlines in image coordinates."""
+    datasource, layer, _info = open_plot_file(path, layer_name)
+    transform = _plot_transform(layer, raster_wkt)
+    mem = gdal.GetDriverByName("MEM").Create("", s_cols, s_rows, 1, gdal.GDT_Int32)
+    mem.SetGeoTransform((gt[0], gt[1] * width / float(s_cols), gt[2], gt[3], gt[4], gt[5] * height / float(s_rows)))
+    if raster_wkt:
+        mem.SetProjection(raster_wkt)
+    vec = ogr.GetDriverByName("Memory").CreateDataSource("plots")
+    srs = osr.SpatialReference()
+    if raster_wkt:
+        srs.ImportFromWkt(raster_wkt)
+    out = vec.CreateLayer("plots", srs if raster_wkt else None, ogr.wkbMultiPolygon)
+    out.CreateField(ogr.FieldDefn("v", ogr.OFTInteger))
+    outlines = []
+    layer.ResetReading()
+    for feature in layer:
+        try:
+            geometry = _plot_geometry(feature, transform)
+        except Exception:
+            geometry = None
+        if geometry is None:
+            continue
+        outlines.append(geometry.ExportToWkt())
+        f = ogr.Feature(out.GetLayerDefn())
+        f.SetField("v", len(outlines))
+        f.SetGeometry(geometry)
+        out.CreateFeature(f)
+    if not outlines:
+        return None, 0, []
+    gdal.RasterizeLayer(mem, [1], out, options=["ATTRIBUTE=v"])
+    labels = mem.GetRasterBand(1).ReadAsArray().astype(np.int32)
+    return labels, len(outlines), outlines
+
+
+def group_plots(values, labels, count, valid, max_zones=4, min_gap=0.0, min_plots=1):
+    """4.14.0: plots grouped into 2 or 3 zones by how green they are (median of `values` per plot), so the
+    user gets one threshold slider per zone instead of one per plot. Returns (zone of every plot 0..count,
+    number of zones, median greenness per zone), zone 0 = no zone; or (None, 0, []) when the plots look alike."""
+    med = np.full(count + 1, np.nan, np.float32)
+    for p in range(1, count + 1):
+        v = values[(labels == p) & valid]
+        v = v[np.isfinite(v)]
+        if v.size >= 30:
+            med[p] = float(np.median(v))
+    have = np.isfinite(med[1:])
+    if have.sum() < 2:
+        return None, 0, []
+    x = med[1:][have].astype(np.float64)
+    for k in range(max_zones, 1, -1):
+        centers = _kmeans_1d(x, k)
+        if np.min(np.diff(centers)) < min_gap:
+            continue
+        zone = np.argmin(np.abs(med[1:, None] - centers[None, :]), axis=1) + 1
+        zone[~have] = 0
+        sizes = np.bincount(zone[have], minlength=k + 1)[1:]
+        if sizes.min() < min_plots:
+            continue
+        return np.concatenate([[0], zone]).astype(np.int32), k, [float(c) for c in centers]
+    return None, 0, []
+
+
+def zone_outlines(zone_of_plot, labels, k, gt, width, height, raster_wkt, plot_outlines=None):
+    """One (multi)polygon per zone, in image coordinates, as WKT: the union of its plots' outlines when the
+    plots come from a file, else the plots traced on the sample grid."""
+    out = []
+    for z in range(1, k + 1):
+        members = [p for p in range(1, len(zone_of_plot)) if zone_of_plot[p] == z]
+        if plot_outlines:
+            geom = ogr.Geometry(ogr.wkbMultiPolygon)
+            for p in members:
+                g = ogr.CreateGeometryFromWkt(plot_outlines[p - 1])
+                if g is None:
+                    continue
+                if g.GetGeometryType() in (ogr.wkbPolygon, ogr.wkbPolygon25D):
+                    geom.AddGeometry(g)
+                else:
+                    for i in range(g.GetGeometryCount()):
+                        geom.AddGeometry(g.GetGeometryRef(i))
+            out.append(geom.ExportToWkt())
+            continue
+        s_rows, s_cols = labels.shape
+        mask = np.isin(labels, members).astype(np.uint8)
+        mem = gdal.GetDriverByName("MEM").Create("", s_cols, s_rows, 1, gdal.GDT_Byte)
+        mem.SetGeoTransform((gt[0], gt[1] * width / float(s_cols), gt[2], gt[3], gt[4], gt[5] * height / float(s_rows)))
+        band = mem.GetRasterBand(1)
+        band.WriteArray(mask)
+        vec = ogr.GetDriverByName("Memory").CreateDataSource("z")
+        lay = vec.CreateLayer("z", None, ogr.wkbPolygon)
+        lay.CreateField(ogr.FieldDefn("v", ogr.OFTInteger))
+        gdal.Polygonize(band, band, lay, 0, [])
+        geom = ogr.Geometry(ogr.wkbMultiPolygon)
+        for f in lay:
+            g = f.GetGeometryRef()
+            if g is not None:
+                geom.AddGeometry(g.Clone())
+        out.append(geom.ExportToWkt())
+    return out
+
+
 def plot_offsets(layer, valid, labels, count, split, low, high, min_pixels=80):
     """local_offsets with plots instead of tiles: the same safeguards, one shift per plot (index 0 = none)."""
     out = np.zeros(count + 1, np.float32)
@@ -1842,7 +2024,14 @@ def _plot_transform(layer, raster_wkt):
     if hasattr(source, "SetAxisMappingStrategy"):
         source.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
         target.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-    return None if source.IsSame(target) else osr.CoordinateTransformation(source, target)
+    if source.IsSame(target):
+        return None
+    try:
+        return osr.CoordinateTransformation(source, target)
+    except (RuntimeError, TypeError, ValueError):
+        # e.g. a Pix4D export whose CRS is an unnamed local ('engineering') system with UTM numbers: no
+        # transformation exists, so the coordinates are taken as they are (they usually match)
+        return None
 
 
 def _plot_geometry(feature, transform):
@@ -2650,6 +2839,28 @@ class NativePPEEngine:
         self.progress(12, "Sampling the full field and calculating possible vegetation indices")
         sample_2d = self._sample_cache
         valid_2d = self._valid(sample_2d)
+        # 4.14.0: plot boundaries from a file (Run tab). PPE then fits inside the plots only, plot by plot,
+        # exactly as for an image cut into plots; pixels outside the plots keep the field's thresholds.
+        file_labels, file_count, file_outlines = None, 0, []
+        if cfg.get("plot_path"):
+            gt0 = self.template.GetGeoTransform()
+            s_rows0, s_cols0 = valid_2d.shape
+            file_labels, file_count, file_outlines = plot_labels_from_file(
+                cfg["plot_path"],
+                cfg.get("plot_layer"),
+                self.template.GetProjection(),
+                gt0,
+                self.width,
+                self.height,
+                s_rows0,
+                s_cols0,
+            )
+            if file_labels is not None and (valid_2d & (file_labels > 0)).sum() >= 500:
+                valid_2d = valid_2d & (file_labels > 0)
+                self.log_cb("Plot boundaries: {} plots from {}.".format(file_count, os.path.basename(cfg["plot_path"])))
+            else:
+                self.log_cb("Plot boundaries: the plot file does not overlap the image, so it is not used.")
+                file_labels, file_count = None, 0
         guard = self._fit_bright_guard(sample_2d, valid_2d) if cfg.get("bright_guard", False) else None
         if cfg.get("bright_guard", False) and guard is None:
             self.log_cb("Bright-soil safeguard skipped: RGB and a supported vegetation index are required.")
@@ -2682,6 +2893,27 @@ class NativePPEEngine:
         forced_plots = plot_mode in ("on", "true", "yes", "1")
         if forced_plots or (plot_mode == "auto" and rgb_only):
             plot_labels, plot_count = detect_plots(valid_2d, force=forced_plots)
+        area_kind = "plots" if plot_labels is not None else ""
+        bare_zone = 0
+        # 4.14.0: zonal thresholds, only when the user asks for them on the Review tab (cfg "zones" = how many).
+        # Left on for every image they hurt (PhenoBench IoU 84.5 -> 65.4), so they are the user's choice.
+        try:
+            zone_n = int(cfg.get("zones") or 0)
+        except (TypeError, ValueError):
+            zone_n = 0
+        zone_n = max(0, min(12, zone_n))
+        if file_labels is not None:  # 4.14.0: the user's plot boundaries win
+            plot_labels, plot_count, area_kind = file_labels, file_count, "plot file"
+        elif plot_labels is None and zone_n >= 2 and all(b in sample_2d for b in ("red", "green", "blue")):
+            # 4.14.0: a whole field: PPE finds the areas that look different itself (zones)
+            gt0 = self.template.GetGeoTransform()
+            pix_m = abs(gt0[1]) * self.width / float(max(1, valid_2d.shape[1]))
+            with np.errstate(all="ignore"):
+                gli_2d = np.asarray(compute_vi("gli", sample_2d), dtype=np.float32)
+            zl, zk, has_bare = detect_zones(gli_2d, rgb_brightness(sample_2d), valid_2d, pix_m, max_zones=zone_n)
+            if zl is not None:
+                plot_labels, plot_count, area_kind = zl, zk + (1 if has_bare else 0), "zones"
+                bare_zone = zk + 1 if has_bare else 0
         dark_mode = str(cfg.get("rgb_darkness", "auto")).lower().strip()
         # auto: only in images cut into plots, and only in the plots where greenness finds no plants
         # (pale plots of thin or grey plants); "on": everywhere (for tests).
@@ -2716,7 +2948,7 @@ class NativePPEEngine:
                 for p in range(1, plot_count + 1):
                     here = valid_2d & (plot_labels == p)
                     if here.sum() >= 80:
-                        pale_lut[p] = float(green_2d[here].mean()) < 0.05
+                        pale_lut[p] = float(green_2d[here].mean()) < 0.05 and p != bare_zone
                 if not pale_lut.any():
                     use_ldark = False
                     pale_lut = None
@@ -2743,9 +2975,22 @@ class NativePPEEngine:
             clean[LDARK] = x
         if plot_labels is not None:
             self.log_cb(
-                "The image is cut into {} plots: thresholds and ground brightness are fitted plot by plot.".format(
-                    plot_count
-                )
+                (
+                    "The image is cut into {} plots: thresholds and ground brightness are fitted plot by plot."
+                    if area_kind == "plots"
+                    else (
+                        "{} plots from the plot file: thresholds and ground brightness are fitted plot by plot."
+                        if area_kind == "plot file"
+                        else (
+                            "The field has {} kinds of areas that look different (bare ground told apart by its smooth"
+                            " texture): thresholds and ground brightness are fitted zone by zone."
+                            if area_kind == "zones"
+                            else "The field has {} kinds of areas that look different (from closed canopy to small"
+                            " plants"
+                            " or bare ground): thresholds and ground brightness are fitted zone by zone."
+                        )
+                    )
+                ).format(plot_count)
             )
 
         # Step 1 of the framework: rank by spread, keep the best layer of each spectral group,
@@ -2814,6 +3059,65 @@ class NativePPEEngine:
             else "Thresholds: one set for the whole field."
         )
         plot_shift = {}
+        # 4.14.0: plots that look alike are grouped into 2 or 3 zones; each zone gets its own threshold slider
+        zones_out = []
+        if area_kind == "zones":
+            n_crop = plot_count - (1 if bare_zone else 0)
+            names = _zone_names(n_crop, "area")
+            wkts = zone_outlines(
+                np.arange(plot_count + 1),
+                plot_labels,
+                n_crop,
+                self.template.GetGeoTransform(),
+                self.width,
+                self.height,
+                self.template.GetProjection(),
+            )
+            for z in range(n_crop):
+                zones_out.append({"name": names[z], "wkt": wkts[z], "plots": 0})
+            self.log_cb(
+                "Zones: {}{}; each zone gets its own threshold slider on the Review tab.".format(
+                    ", ".join(z["name"] for z in zones_out), " and bare ground (left as soil)" if bare_zone else ""
+                )
+            )
+        elif plot_labels is not None and zone_n >= 2 and plot_count >= 2:
+            ref_name = next(
+                (n for n in ("gli", "ndvi") if n in VI_META and all(b in sample_2d for b in VI_META[n][0])), None
+            )
+            ref_name = ref_name or next((n for n in chosen if n != LDARK), None)
+            if ref_name:
+                with np.errstate(all="ignore"):
+                    ref_2d = np.asarray(compute_vi(ref_name, sample_2d), dtype=np.float32)
+                zone_of_plot, n_zones, centers = group_plots(
+                    ref_2d, plot_labels, plot_count, valid_2d, max_zones=min(zone_n, plot_count)
+                )
+                if zone_of_plot is not None:
+                    names = _zone_names(n_zones, "plots")
+                    wkts = zone_outlines(
+                        zone_of_plot,
+                        plot_labels,
+                        n_zones,
+                        self.template.GetGeoTransform(),
+                        self.width,
+                        self.height,
+                        self.template.GetProjection(),
+                        file_outlines if area_kind == "plot file" else None,
+                    )
+                    for z in range(n_zones):
+                        zones_out.append(
+                            {
+                                "name": names[z],
+                                "wkt": wkts[z],
+                                "plots": int((zone_of_plot == z + 1).sum()),
+                                "median_" + ref_name: centers[z],
+                            }
+                        )
+                    self.log_cb(
+                        "Zones: the {} plots fall into {} groups ({}); each zone gets its own threshold slider on the"
+                        " Review tab.".format(
+                            plot_count, n_zones, ", ".join("{} {}".format(z["plots"], z["name"]) for z in zones_out)
+                        )
+                    )
 
         # Step 2: four thresholds on every chosen layer.
         half_mixture = bool(cfg.get("half_mixture", False))
@@ -3267,6 +3571,8 @@ class NativePPEEngine:
             canopy_regime="classic",
             adaptation_mode="adaptive" if adaptive else "global",
             plots_fitted=plot_count,
+            plot_source=area_kind,
+            zones=zones_out,
             rgb_darkness=bool(LDARK in chosen),
             half_mixture=half_mixture,
             spread_ranking=[{"layer": name, "group": group, "spread": spread} for spread, name, group in leaders],

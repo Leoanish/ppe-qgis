@@ -3,6 +3,8 @@
 import logging
 import json
 import os
+from html import escape as html_escape
+import re
 import time
 from statistics import median
 
@@ -121,6 +123,80 @@ class _AdaptiveRow(QWidget):
             self.box.setDirection(want)
             self.updateGeometry()
         super().resizeEvent(event)
+
+
+_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z(\"'0-9])")
+
+
+def _bullets(text):
+    """A long hint as (first sentence, the rest as bullet points in rich text)."""
+    text = " ".join(str(text or "").split())
+    parts = [p.strip() for p in _SENTENCE.split(text) if p.strip()]
+    if not parts:
+        return "", ""
+    head, rest = parts[0], parts[1:]
+    if len(head) > 90 and ": " in head[:80]:  # e.g. "Output, in the folder: a.gpkg (...), b.csv": the list folds
+        head, more = head.split(": ", 1)
+        head += ":"
+        rest = [m.strip() for m in re.split(r",\s+(?=[\w.-]+\.(?:gpkg|tif|csv|json))", more)] + rest
+    if not rest:
+        return head, ""
+    items = "".join("<li>{}</li>".format(html_escape(p)) for p in rest)
+    return head, "<ul style='margin-top:0px; margin-bottom:0px; -qt-list-indent:1;'>{}</ul>".format(items)
+
+
+class _InfoHint(QWidget):
+    """4.14.0: a long hint shows its first sentence; the rest is folded under an ⓘ button as bullet points.
+    The original label stays the object the code updates: its setText refills both parts."""
+
+    LIMIT = 100  # hints longer than this (with more than one sentence) are folded
+
+    def attach(self, label):
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(2)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(4)
+        self.head = QLabel()
+        self.head.setObjectName("ppeHint")
+        self.head.setWordWrap(True)
+        self.head.setMinimumWidth(1)
+        self.toggle = QToolButton()
+        self.toggle.setText("ⓘ")
+        self.toggle.setCheckable(True)
+        self.toggle.setAutoRaise(True)
+        self.toggle.setToolTip("More about this")
+        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        top.addWidget(self.head, 1)
+        top.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignTop)
+        box.addLayout(top)
+        self.body = label
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setWordWrap(True)
+        label.setMinimumWidth(1)
+        box.addWidget(label)
+        self.toggle.toggled.connect(self._show_more)
+        original = label.setText
+        self._set_body = original
+        hidden = label.isHidden()
+        label.setText = self.set_text
+        self.set_text(label.text())
+        self.setVisible(not hidden)
+        label.setVisible = self.setVisible
+        label.setHidden = self.setHidden
+        label.show = self.show
+        label.hide = self.hide
+
+    def set_text(self, text):
+        head, rest = _bullets(text)
+        self.head.setText(head)
+        self._set_body(rest)
+        self.toggle.setVisible(bool(rest))
+        self._show_more(self.toggle.isChecked())
+
+    def _show_more(self, on):
+        QLabel.setVisible(self.body, bool(on) and self.toggle.isVisible())
 
 
 class _WrapCheck(QWidget):
@@ -438,6 +514,21 @@ class PPEDockWidget(QDockWidget):
         layout.setSpacing(10)
         return page, layout
 
+    def _fold_hints(self, root):
+        """4.14.0: long hints show one sentence; the rest folds under ⓘ as bullet points."""
+        for label in root.findChildren(QLabel):
+            if label.objectName() != "ppeHint" or isinstance(label.parentWidget(), _InfoHint):
+                continue
+            text = label.text()
+            if len(text) <= _InfoHint.LIMIT or label.textFormat() == Qt.TextFormat.RichText or "<" in text:
+                continue
+            lay = label.parentWidget().layout() if label.parentWidget() else None
+            holder = _InfoHint()
+            if lay is None or lay.replaceWidget(label, holder) is None:
+                holder.deleteLater()
+                continue
+            holder.attach(label)
+
     def _fit_width(self, root):
         """4.12.2: nothing in the panel may keep it wider than the user made it. Long check box texts wrap,
         rows of buttons stack when the panel is narrow, long labels wrap."""
@@ -499,6 +590,7 @@ class PPEDockWidget(QDockWidget):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         content.setMinimumWidth(0)
         self._fit_width(content)
+        self._fold_hints(content)
         # Long combo entries and labels must never force the page wider than the dock.
         for combo in content.findChildren(QComboBox):
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -763,6 +855,38 @@ class PPEDockWidget(QDockWidget):
         how_layout.addWidget(self._note(flow, "accent"))
         layout.addWidget(self._collapsible("How it works", how))
 
+        # 4.14.0: optional plot boundaries. With them PPE fits every plot on its own; without them it finds
+        # the areas that look different itself. Plots that look alike are grouped into 2 or 3 zones, and each
+        # zone gets its own threshold slider on the Review tab.
+        plots_box = QWidget()
+        plots_line = QHBoxLayout(plots_box)
+        plots_line.setContentsMargins(0, 0, 0, 0)
+        plots_line.setSpacing(6)
+        self.run_plots_label = QLabel("Plot boundaries (optional): none")
+        self.run_plots_label.setWordWrap(True)
+        self.run_plots_label.setMinimumWidth(1)
+        run_plots_browse = QPushButton("Plot file…")
+        run_plots_browse.setProperty("secondary", True)
+        run_plots_browse.setToolTip("A GeoPackage, Shapefile or GeoJSON with one polygon per plot")
+        run_plots_browse.clicked.connect(self._browse_aoi)
+        self.run_plots_clear = QToolButton()
+        self.run_plots_clear.setText("✕")
+        self.run_plots_clear.setToolTip("Run without the plot file")
+        self.run_plots_clear.setVisible(False)
+        self.run_plots_clear.clicked.connect(self._clear_run_plots)
+        plots_line.addWidget(self.run_plots_label, 1)
+        plots_line.addWidget(run_plots_browse)
+        plots_line.addWidget(self.run_plots_clear)
+        layout.addWidget(plots_box)
+        plots_hint = QLabel(
+            "A plot file lets PPE fit each plot on its own (best for trials whose plots look very different). "
+            "Without one, PPE finds the areas that look different itself. Either way, similar plots or areas are "
+            "grouped into 2 or 3 zones, each with its own slider on the Review tab."
+        )
+        plots_hint.setWordWrap(True)
+        plots_hint.setObjectName("ppeHint")
+        layout.addWidget(plots_hint)
+
         self.generate_button = QPushButton("Run PPE")
         self.generate_button.setProperty("primary", True)
         self.cancel_button = QPushButton("Cancel")
@@ -900,6 +1024,7 @@ class PPEDockWidget(QDockWidget):
         layout.addWidget(self.curve_button)
 
         layout.addWidget(self._pale_card())
+        layout.addWidget(self._zonal_box())
         layout.addWidget(self._crops_box())
 
         self.apply_button = QPushButton("Finalize mask")
@@ -1063,6 +1188,58 @@ class PPEDockWidget(QDockWidget):
         except Exception as err:
             self.append_log("Could not label the plots: {}".format(err))
 
+    def _sync_run_plots(self):
+        if not hasattr(self, "run_plots_label"):
+            return
+        path = getattr(self, "_plots_loaded_from", None)
+        self.run_plots_label.setText(
+            "Plot boundaries: {}".format(os.path.basename(path)) if path else "Plot boundaries (optional): none"
+        )
+        self.run_plots_label.setToolTip(path or "")
+        self.run_plots_clear.setVisible(bool(path))
+
+    def _clear_run_plots(self):
+        self.aoi_path.clear()
+        self._clear_plots("Choose the plot file: the plots appear on the map with their IDs so you can check them.")
+
+    def _add_zone_rows(self, zones):
+        """4.14.0: one crop-area row per zone PPE found, so each zone has its own threshold slider."""
+        if any(row["geometry"] is not None and not row.get("zone") for row in self.crop_rows):
+            return  # crop areas the user drew stay as they are
+        if any(row.get("zone") for row in self.crop_rows):
+            self._clear_crops()  # zones of an earlier run
+            self._zones_gone()
+        if len(zones) < 2 or not self.result.get("vote_path"):
+            return
+        from qgis.core import QgsCoordinateReferenceSystem, QgsGeometry
+
+        self._clear_crops()
+        crs = QgsCoordinateReferenceSystem()
+        crs.createFromWkt(self._image_wkt())
+        self._crop_crs = crs
+        for z in zones:
+            geometry = QgsGeometry.fromWkt(z.get("wkt", ""))
+            if geometry is None or geometry.isEmpty():
+                continue
+            name = "{} ({} plots)".format(z["name"], z["plots"]) if z.get("plots") else z["name"]
+            row = self._add_crop_row(name)
+            row["geometry"] = geometry
+            row["zone"] = True
+            row["status"].setText("✓ zone")
+        self.add_crop_button.setEnabled(True)
+        self.crops_note.setText(
+            "PPE found {} zones that look different (plots or areas grouped by how green they are). Each zone has "
+            "its own slider below; rename them, redraw them or add your own.".format(len(zones))
+        )
+        if self._drawn_rows():
+            self._show_crop_layer()
+            self._request_zones()
+            self.append_log(
+                "Zones: {} areas, each with its own threshold slider under Crops in this image.".format(
+                    len(self._drawn_rows())
+                )
+            )
+
     def _clear_plots(self, message):
         self._filling_plots = True
         self.aoi_layer.clear()
@@ -1072,6 +1249,7 @@ class PPEDockWidget(QDockWidget):
         self.aoi_id_field.addItem("Automatic · feature ID", "")
         self._filling_plots = False
         self._plots_loaded_from = None
+        self._sync_run_plots()
         try:
             remove_role("plots")
         except Exception:
@@ -1102,6 +1280,7 @@ class PPEDockWidget(QDockWidget):
         self.aoi_id_field.setCurrentIndex(max(0, self.aoi_id_field.findData(wanted)))
         self._filling_plots = False
         self._plots_loaded_from = path
+        self._sync_run_plots()
         lines = [
             "{} plots in layer '{}'. Coordinate system: {}.".format(
                 info["features"], info["layer"], info["crs_name"] or "none"
@@ -3860,6 +4039,11 @@ class PPEDockWidget(QDockWidget):
             "shadow_guard": True,
             "biofilm_guard": True,
         }
+        if hasattr(self, "zonal_check") and self.zonal_check.isChecked():  # 4.14.0: zones, the user's choice
+            config["zones"] = self.zone_count.value()
+        if getattr(self, "_plots_loaded_from", None):  # 4.14.0: the plot file of the Run / Plots tab
+            config["plot_path"] = self._plots_loaded_from
+            config["plot_layer"] = self.aoi_layer.currentData()
         config["field_info"] = self.field_info()
         # 4.6.6: each image gets its own folder in the output folder (as a batch image does), so two
         # images never overwrite each other's mask, count or labels. The batch keeps its own layout.
@@ -4448,7 +4632,15 @@ class PPEDockWidget(QDockWidget):
 
     def _lockables(self):
         widgets = [self.threshold_slider, self.suggestion_button, self.apply_button]
-        for name in ("same_threshold", "add_crop_button", "weed_review_button", "field_stage"):
+        for name in (
+            "same_threshold",
+            "add_crop_button",
+            "weed_review_button",
+            "field_stage",
+            "zonal_check",
+            "zone_count",
+            "zone_button",
+        ):
             if hasattr(self, name):
                 widgets.append(getattr(self, name))
         for row in (self.zone_info or {}).get("rows", []) if getattr(self, "zone_info", None) else []:
@@ -4734,6 +4926,75 @@ class PPEDockWidget(QDockWidget):
             "(click the corners, right-click to finish, Esc to cancel). Each crop then gets its own slider; "
             "the slider above sets the rest of the image."
         )
+
+    def _zonal_box(self):
+        """4.14.0: zonal thresholds, the user's choice. PPE groups plots (or, without plots, areas) that look
+        alike into N zones, fits each zone on its own and gives every zone its own slider."""
+        frame = QFrame()
+        frame.setObjectName("card")
+        box = QVBoxLayout(frame)
+        box.setContentsMargins(14, 12, 14, 12)
+        box.setSpacing(6)
+        title = QLabel("Zonal thresholds")
+        title.setObjectName("cardTitle")
+        box.addWidget(title)
+        hint = QLabel(
+            "Try this if parts of the field are masked badly, e.g. pale plots next to green plots. PPE groups plots "
+            "that look alike (or, without plots, areas that look alike) into zones, fits each zone on its own and "
+            "gives every zone its own slider under Crops in this image. More zones = finer control. It runs PPE "
+            "once more."
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("ppeHint")
+        box.addWidget(hint)
+        line = QHBoxLayout()
+        line.setSpacing(6)
+        self.zonal_check = QCheckBox("Use zones")
+        self.zone_count = QSpinBox()
+        self.zone_count.setRange(2, 12)
+        self.zone_count.setValue(4)
+        self.zone_count.setSuffix(" zones")
+        self.zone_count.setToolTip("How many zones: 4 to start; add more for finer control")
+        self.zone_button = QPushButton("Make zones")
+        self.zone_button.setProperty("secondary", True)
+        line.addWidget(self.zonal_check)
+        line.addWidget(self.zone_count)
+        line.addStretch(1)
+        line.addWidget(self.zone_button)
+        box.addLayout(line)
+        self.zonal_status = QLabel("")
+        self.zonal_status.setWordWrap(True)
+        self.zonal_status.setObjectName("ppeHint")
+        self.zonal_status.setVisible(False)
+        box.addWidget(self.zonal_status)
+        self.zonal_check.toggled.connect(self._zonal_controls)
+        self.zone_count.valueChanged.connect(self._zonal_controls)
+        self.zone_button.clicked.connect(self._make_zones)
+        self._zonal_controls()
+        return frame
+
+    def _zones_in_result(self):
+        return len((self.result or {}).get("zones") or [])
+
+    def _zonal_controls(self, *_args):
+        on = self.zonal_check.isChecked()
+        have = self._zones_in_result()
+        ready = bool((self.result or {}).get("vote_path")) and not self._busy
+        self.zone_count.setEnabled(on and ready)
+        if on:
+            self.zone_button.setText("Make {} zones".format(self.zone_count.value()))
+            self.zone_button.setEnabled(ready and have != self.zone_count.value())
+            self.zone_button.setVisible(True)
+        else:
+            self.zone_button.setText("Back to one threshold")
+            self.zone_button.setEnabled(ready)
+            self.zone_button.setVisible(bool(have))
+        self.zonal_check.setEnabled(ready)
+
+    def _make_zones(self):
+        """Run PPE again with (or without) zones; the result comes back to this tab."""
+        self._zones_run = True
+        self._emit_generate()
 
     def _crops_box(self):
         frame = QFrame()
@@ -5187,6 +5448,8 @@ class PPEDockWidget(QDockWidget):
 
     def set_running(self, running, action="run"):
         self._busy = bool(running)
+        if hasattr(self, "zonal_check"):
+            self._zonal_controls()
         if running:
             self._action = action
             bar = self._bar_for(action)
@@ -5374,8 +5637,12 @@ class PPEDockWidget(QDockWidget):
             "ldark": "darker than ground",
         }
         layers = ", ".join(names.get(n, n.upper()) for n in result.get("selected_layers", [])) or "—"
-        if result.get("plots_fitted"):  # 4.13.0
-            layers += " · fitted plot by plot ({} plots)".format(result["plots_fitted"])
+        if result.get("plots_fitted"):  # 4.13.0 / 4.14.0
+            layers += (
+                " · fitted zone by zone ({} zones)".format(len(result.get("zones") or []))
+                if result.get("plot_source") == "zones"
+                else " · fitted plot by plot ({} plots)".format(result["plots_fitted"])
+            )
         seconds = float((result.get("timings", {}) or {}).get("total", 0.0))
         self.run_summary.setText(
             "{}Canopy at {:.2f}{}: {}\nLayers: {} · {} votes\nMap: {}{}\nGuards removed: {}\nPPE {} · {}".format(
@@ -5403,8 +5670,23 @@ class PPEDockWidget(QDockWidget):
             row["value"].setText("{:.2f}".format(threshold))
         self.crops_note.setText(self._crops_hint())
         self._update_stage_tip()
-        if self._drawn_rows():
+        if self._drawn_rows() and not any(row.get("zone") for row in self.crop_rows):
             QTimer.singleShot(300, self._request_zones)  # the vote changed: rebuild the crop preview
+        self._add_zone_rows(result.get("zones") or [])
+        if hasattr(self, "zonal_status"):
+            zones = result.get("zones") or []
+            self.zonal_status.setVisible(bool(zones) or self.zonal_check.isChecked())
+            self.zonal_status.setText(
+                "✓ {} zones: {}. Each has its own slider under Crops in this image.".format(
+                    len(zones), ", ".join(z["name"].split(": ", 1)[-1] for z in zones)
+                )
+                if zones
+                else ("No zones: the field looks the same everywhere." if self.zonal_check.isChecked() else "")
+            )
+            self._zonal_controls()
+        if getattr(self, "_zones_run", False):
+            self._zones_run = False
+            QTimer.singleShot(0, lambda: self.show_tab("review"))
         self.applied_status.setText(
             ("⚠ " + warning.strip().replace("\n", "\n⚠ ") + "\n\n" if warning else "")
             + "Move the slider and watch the map. When the mask looks right, finalize it."
