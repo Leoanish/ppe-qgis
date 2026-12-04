@@ -18,4 +18,4 @@ jobs:
           python3 -m pip install --quiet --break-system-packages flake8 || python3 -m pip install --quiet flake8
           python3 -m flake8 --max-line-length=120 ppe_qgis
       - name: Unit tests
-        run: python3 -m unittest discover -s tests -v
+        run: python3 tests/run_tests.py
