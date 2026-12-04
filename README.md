@@ -8,6 +8,8 @@ PPE separates plant pixels from soil in drone orthomosaics, with no training dat
 
 **How it works, in one paragraph.** PPE ranks the vegetation indices the image allows by how well they spread plant from soil. It splits the three best with four automatic thresholds (Otsu, CDF knee, k-means and multi-Otsu), and the twelve results vote. A pixel's vote is the share of those twelve that call it plant. Guards then remove shadows, algae on wet soil and grey objects. You choose the vote threshold with a live slider; for images with a NIR band PPE suggests one.
 
+**New in 4.15.0:** zones are easier to trust and use: each zone's slider starts at PPE's suggestion for it, with a one-line summary; smooth zone borders; optional row-aware zones; click a wrong spot to fix its zone; save and load zone settings; check the mask with your own labelled points. Runs are faster (a 48-megapixel field: 8.0 → 5.8 s; *Make zones* 9.3 → 5.0 s) with identical results, and old runs are removed from the working cache automatically (the last 5 are kept).
+
 **New in 4.14.2:** bare ground is a zone of its own (no part of the field is left without a zone); *Show zones on the map* colours each zone (yellow = palest … blue = greenest, grey = bare ground); zones are undone in one click with no rerun; the map always zooms to the result.
 
 **New in 4.14.0:** zonal thresholds on the Review tab: tick *Use zones*, pick how many (4 to start) and PPE groups similar plots, or similar areas of a whole field, into zones with one slider each. An optional plot file on the Run tab lets PPE fit every plot on its own. Help texts now show one line, with details under ⓘ.
@@ -159,6 +161,21 @@ Different crops, or the same crop at a different stage, can need different thres
 2. The outline is shown as **PPE · Crop areas**. **Redraw** replaces it; **✕** removes the crop.
 
 Only the threshold differs between areas; the vote itself is the same, so a crop slider at the main slider's value gives exactly the usual mask.
+
+### Zones (4.14) and the 4.15 zone tools
+
+For a whole field where some parts are pale and others green, tick **Use zones** on the Review tab's *Zonal thresholds* card and click **Make 4 zones**. PPE splits the field into areas that look alike (palest to greenest, plus bare ground) and gives each its own slider under *Crops in this image*.
+
+- **Suggested start per zone.** Each zone's slider starts at the steadiest setting for that zone: where its mask changes least when the slider moves 0.05 either way. **↺** goes back to it. It needs no NIR band, so it works for camera RGB images too.
+- **One line per zone** under its slider: how much of the field it covers, how much of it is plant now, and PPE's suggestion.
+- **Smooth zone borders** (on by default): in the finalized mask, the thresholds of two neighbouring crop zones blend over 1.5 m, so there is no hard step where zones meet. Bare ground keeps its own threshold. With equal thresholds the mask is exactly as before. The live preview shows hard borders.
+- **Follow the crop rows** (optional, off by default): PPE finds the row direction and spacing in the vote and, cell by cell (4 m), counts faint pixels on a row line a little more (up to +0.08) and pixels between rows a little less. Where no rows show (closed canopy, roads, alleys) nothing changes. On our synthetic test field with known plants it did not improve the mask (IoU 83.8 → 82.9 at 0.50), so check it on your own field, ideally with labels (below).
+- **Click to fix.** Click a spot on the map that PPE got wrong: left click = plant, right click = soil. PPE moves only that zone's slider, just enough, and says how much the zone's plant cover changed. Without zones it moves the main slider.
+- **Save zones… / Load zones…** keep the number of zones and every slider in a small JSON file, to start the next flight over the same field from them.
+
+### Check with your own labels (4.15)
+
+To judge a mask with numbers rather than by eye: **Make 100 points** scatters points evenly over the zones (or the image) and opens them for editing as *PPE · Points to label* (white until labelled, then green or orange). Type `plant` or `soil` in each point's *label* field and save. **Score my labels** shows how many points agree with the mask, zone by zone, how many of your plants PPE found, and which slider value your labels favour; **Use the sliders your labels favour** sets them. The points are saved as `ppe_check_points.gpkg` in the image's output folder, so labelling can be spread over several sessions.
 
 ## 7. What PPE found: tassels, leaf edges, shade, dry leaves, sparse spots, weeds
 

@@ -3,7 +3,7 @@ name=Plant Pixel Extractor
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=Plant and soil segmentation for RGB, multispectral and hyperspectral drone imagery.
-version=4.14.2
+version=4.15.0
 author=Anish Bhattarai
 email=leoanish9@gmail.com
 about=Plant Pixel Extractor (PPE) separates plant pixels from soil in drone orthomosaics without training data. It ranks the vegetation indices the image allows by how well they spread plant from soil, splits the three best with four automatic thresholds (Otsu, CDF knee, k-means, multi-Otsu) and lets the twelve results vote. Guards remove shadows, algae on wet soil and grey objects. Works with RGB cameras, multispectral sensors (MicaSense, Sequoia, DJI and others, as one file, a folder or separate band files) and hyperspectral cubes; thermal bands are ignored. The image appears on the map as soon as it is chosen, a live slider previews the mask, and results export as rasters, per-band and per-index layers, and plot statistics for an AOI. A Batch tab runs a whole folder of images and lets you review each mask. Two more goals use the same mask: a plant counter (early season) that proposes one point per plant, finds the crop rows itself and marks plants between rows as possible weeds, which you then check and correct on the map with add, remove and plant or weed tools; after a run, weeds between and inside the crop rows are listed in What PPE found, you review them on the map with one click per plant, and leave them out for a clean crop-only mask; training data for a fast plant and soil model, image tiles with PPE labels and no hand labelling (the included tools/ppe_train.py trains, checks and updates the model outside QGIS and needs PyTorch); and create labels for your own machine-learning model: plant, soil and (optionally) weed points from clear pixels only, weeds never labelled as plant, spread over the whole range of the image by conditioned Latin hypercube sampling, optionally inside an area you draw, which you check on the map and grow into buffers that never cross into the other class. No extra installation: it uses the GDAL and NumPy that ship with QGIS. Works on QGIS 3.28 to 4.x; tested on QGIS 3.34 (Linux); feedback from Windows and macOS users is welcome.
@@ -16,7 +16,17 @@ tags=drone,raster,plant,canopy,multispectral,vegetation,segmentation,plant count
 repository=https://github.com/Leoanish/ppe-qgis
 tracker=https://github.com/Leoanish/ppe-qgis/issues
 homepage=https://github.com/Leoanish/ppe-qgis
-changelog=4.14.2:
+changelog=4.15.0:
+    - Each zone's slider starts at PPE's suggestion for that zone (the steadiest setting, also for RGB images); a round-arrow button goes back to it.
+    - One line under each zone's slider: its share of the field, how much of it is plant now and PPE's suggestion.
+    - Smooth zone borders (on by default): thresholds of neighbouring crop zones blend over 1.5 m in the finalized mask. Equal thresholds give the same mask as before.
+    - Follow the crop rows (optional, off): PPE finds row direction and spacing and counts faint pixels on the rows a little more, pixels between rows a little less.
+    - Click to fix: click a wrong spot on the map (left = plant, right = soil) and PPE moves only that zone's slider, just enough.
+    - Save zones and Load zones: reuse every zone's slider on the next flight over the field.
+    - Check with your own labels: PPE scatters 100 points over the zones; label them plant or soil and see in numbers how well the mask agrees, zone by zone, and which slider your labels favour.
+    - Faster: outputs are written with fast compression on all cores, confident labels are written in the same pass, and a rerun of the same image (Make zones) reuses the image sample and display. On a 48-megapixel field the first run went from 8.0 to 5.8 s and Make zones from 9.3 to 5.0 s, with identical results.
+    - The working cache tidies itself: only the last 5 runs are kept (plus the result on screen); finalized masks are never touched.
+    4.14.2:
     - Builds on 4.14.0 (its area zones are kept). The 4.14.1 plot finder is no longer used; 4.14.1 was withdrawn.
     - Bare ground (roads, alleys, field edges) is a zone of its own with its own slider, so no part of the field is left without a zone.
     - Show zones on the map: each zone in its own colour (yellow = palest, then green, teal and blue = greenest; grey = bare ground), labelled, and switched on or off from the zones card.

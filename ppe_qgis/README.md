@@ -70,6 +70,22 @@ Different crops can need different thresholds; on a corn field at tasselling, fo
 
 Only the threshold differs between areas; the vote is the same as without crop areas, so a crop slider at the same value as the main slider gives exactly the usual mask. Where outlines overlap, the crop listed first wins. Every crop slider starts at the suggested threshold of the whole image: a suggestion per crop area was tested on Kritis and was not reliable on closed canopy (it gave 0.95 for soybean, which would drop shaded leaves). Preparing the areas takes a few seconds (7 s on a 9371 × 10056 field) and moving a slider is instant.
 
+
+### Zones (4.14) and the 4.15 zone tools
+
+For a whole field where some parts are pale and others green, tick **Use zones** on the Review tab's *Zonal thresholds* card and click **Make 4 zones**. PPE splits the field into areas that look alike (palest to greenest, plus bare ground) and gives each its own slider under *Crops in this image*.
+
+- **Suggested start per zone.** Each zone's slider starts at the steadiest setting for that zone: where its mask changes least when the slider moves 0.05 either way. **↺** goes back to it. It needs no NIR band, so it works for camera RGB images too.
+- **One line per zone** under its slider: how much of the field it covers, how much of it is plant now, and PPE's suggestion.
+- **Smooth zone borders** (on by default): in the finalized mask, the thresholds of two neighbouring crop zones blend over 1.5 m, so there is no hard step where zones meet. Bare ground keeps its own threshold. With equal thresholds the mask is exactly as before. The live preview shows hard borders.
+- **Follow the crop rows** (optional, off by default): PPE finds the row direction and spacing in the vote and, cell by cell (4 m), counts faint pixels on a row line a little more (up to +0.08) and pixels between rows a little less. Where no rows show (closed canopy, roads, alleys) nothing changes. On our synthetic test field with known plants it did not improve the mask (IoU 83.8 → 82.9 at 0.50), so check it on your own field, ideally with labels (below).
+- **Click to fix.** Click a spot on the map that PPE got wrong: left click = plant, right click = soil. PPE moves only that zone's slider, just enough, and says how much the zone's plant cover changed. Without zones it moves the main slider.
+- **Save zones… / Load zones…** keep the number of zones and every slider in a small JSON file, to start the next flight over the same field from them.
+
+### Check with your own labels (4.15)
+
+To judge a mask with numbers rather than by eye: **Make 100 points** scatters points evenly over the zones (or the image) and opens them for editing as *PPE · Points to label* (white until labelled, then green or orange). Type `plant` or `soil` in each point's *label* field and save. **Score my labels** shows how many points agree with the mask, zone by zone, how many of your plants PPE found, and which slider value your labels favour; **Use the sliders your labels favour** sets them. The points are saved as `ppe_check_points.gpkg` in the image's output folder, so labelling can be spread over several sessions.
+
 ## What PPE found: five kinds to leave out, one to add
 
 Every run sorts out six kinds of pixel worth pointing out (five to leave out, one to add). Nothing is tied to a field or a crop: the references are measured on the image itself, from the sample pixels nearly all voters agree on (vote 0.9 or more: green plant; 0.1 or less: ground): the green leaves' NDVI, green/red, brightness and NIR (sunlit half), and bare soil's NIR (NDVI under 0.25, else the barer half of the ground; all of it for the pale-plant floor, its sunlit half for shaded leaves). Leaf-side NDVI cut-offs (green leaf 0.8, plant 0.6, canopy 0.7, pale 0.5–0.82, shaded 0.5) are the values first tuned on Kritis, scaled by this image's green-leaf NDVI over Kritis's 0.88 (0.6–1.1 times); colour cut-offs are shares of this image's green-leaf green/red (pale under 0.66 times, dry under 0.49 times; on Kritis 1.5 and 1.1). Bare-soil NDVI levels (0.25, dark 0.3) are physical and stay.

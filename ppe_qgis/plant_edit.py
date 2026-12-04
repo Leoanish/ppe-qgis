@@ -473,3 +473,38 @@ class WeedReviewTool(QgsMapTool):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.done.emit()
+
+
+class SpotFixTool(QgsMapTool):
+    """4.15.0: click to fix. Left click = this spot is a plant, right click = it is soil. Emits clicked(x, y, plant)
+    in the image's coordinates; Esc emits done()."""
+
+    clicked = pyqtSignal(float, float, bool)
+    done = pyqtSignal()
+
+    def __init__(self, canvas, image_path):
+        super().__init__(canvas)
+        from osgeo import gdal
+        from qgis.core import QgsCoordinateReferenceSystem
+
+        ds = gdal.Open(image_path)
+        self.crs = QgsCoordinateReferenceSystem.fromWkt(ds.GetProjection() if ds else "")
+        ds = None
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def canvasReleaseEvent(self, event):
+        if event.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            return
+        p = self.toMapCoordinates(event.pos())
+        if self.crs.isValid():
+            try:
+                p = QgsCoordinateTransform(
+                    self.canvas().mapSettings().destinationCrs(), self.crs, QgsProject.instance()
+                ).transform(p)
+            except Exception:
+                return
+        self.clicked.emit(float(p.x()), float(p.y()), event.button() == Qt.MouseButton.LeftButton)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.done.emit()

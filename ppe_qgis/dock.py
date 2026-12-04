@@ -67,7 +67,15 @@ from .native_engine import (
     open_plot_file,
     plots_over_image,
     scan_band_folder,
+    threshold_to_fix,
+    read_spot,
+    make_check_points,
+    read_labels,
+    score_labels,
+    CHECK_POINTS,
+    ZONE_BLEND_M,
 )
+from .version import PLUGIN_VERSION
 
 _LOG = logging.getLogger(__name__)  # errors PPE deliberately ignores are kept here (debug level)
 
@@ -806,7 +814,11 @@ class PPEDockWidget(QDockWidget):
         self.work_path = QLineEdit()
         self.work_path.setPlaceholderText("Fast local folder for temporary files")
         output_form.addRow("Working cache", self._path_row(self.work_path, directory=True))
-        cache_help = QLabel("Keep the working cache on a local disk, not OneDrive, Dropbox or a network drive.")
+        cache_help = QLabel(
+            "Keep the working cache on a local disk, not OneDrive, Dropbox or a network drive. "
+            "PPE tidies it itself: only the last 5 runs are kept (about 100 MB each), plus the result on screen. "
+            "Finalized masks go to the output folder and are never removed."
+        )
         cache_help.setWordWrap(True)
         cache_help.setObjectName("ppeHint")
         output_form.addRow(cache_help)
@@ -1027,6 +1039,7 @@ class PPEDockWidget(QDockWidget):
         layout.addWidget(self._pale_card())
         layout.addWidget(self._zonal_box())
         layout.addWidget(self._crops_box())
+        layout.addWidget(self._check_box())
 
         self.apply_button = QPushButton("Finalize mask")
         self.apply_button.setProperty("primary", True)
@@ -1228,6 +1241,7 @@ class PPEDockWidget(QDockWidget):
             row["zone"] = True
             row["bare"] = bool(z.get("bare"))
             row["status"].setText("✓ zone")
+            row["fresh"] = True  # its slider moves to PPE's suggestion for it once the zone is ready
         self.add_crop_button.setEnabled(True)
         self.crops_note.setText(
             "PPE found {} zones that look different (plots or areas grouped by how green they are). Each zone has "
@@ -4085,6 +4099,13 @@ class PPEDockWidget(QDockWidget):
                             row["name"].text().strip() or "crop {}".format(i + 1)
                             for i, row in enumerate(self.zone_info["rows"])
                         ],
+                        # 4.15.0: smooth borders between PPE's crop zones; row-aware zones
+                        "zone_bare": [bool(row.get("bare")) for row in self.zone_info["rows"]],
+                        "zone_blend_m": (
+                            ZONE_BLEND_M if self._zones_shown() and self.zone_blend_check.isChecked() else 0.0
+                        ),
+                        "follow_rows": bool(self.zone_info.get("rows_path")),
+                        "rows_path": self.zone_info.get("rows_path", ""),
                     }
                 )
         elif action.startswith("export"):
@@ -4644,12 +4665,18 @@ class PPEDockWidget(QDockWidget):
             "zone_count",
             "zone_button",
             "zone_undo_button",
+            "zone_blend_check",
+            "zone_rows_check",
+            "zone_fix_button",
+            "zone_load_button",
         ):
             if hasattr(self, name):
                 widgets.append(getattr(self, name))
         for row in (self.zone_info or {}).get("rows", []) if getattr(self, "zone_info", None) else []:
             if row.get("slider") is not None:
                 widgets.append(row["slider"])
+            if row.get("suggest") is not None:
+                widgets.append(row["suggest"])
         for row in getattr(self, "finding_rows", {}).values():
             widgets += [row["minus"], row["plus"]]
         return widgets
@@ -4950,8 +4977,16 @@ class PPEDockWidget(QDockWidget):
             "under Crops in this image. "
             "With plots (an image cut into plots, or a plot file), each plot is fitted on its own and plots that "
             "look alike form a zone. "
+            "Each zone's slider starts at PPE's suggestion for it: the steadiest setting, where the zone's mask "
+            "changes least (↺ goes back to it). "
+            "The line under each slider says how much of the field the zone covers and how much of it is plant now. "
             "Show zones on the map colours each zone, so you can see which slider moves which part. "
-            "More zones give finer control; it takes one more run (about 10 s on a large field). "
+            "Smooth zone borders blends the thresholds of neighbouring zones over 1.5 m in the finalized mask. "
+            "Follow the crop rows (optional) counts faint pixels on the rows a little more and pixels between rows "
+            "a little less. "
+            "Click to fix: click a wrong spot on the map and PPE moves only that zone's slider, just enough. "
+            "Save zones keeps the sliders for the next flight over the field; Load zones starts from them. "
+            "More zones give finer control; it takes one more run (a few seconds: PPE reuses the image it read). "
             "Untick Use zones to undo at once: the earlier result comes back with no rerun."
         )
         hint.setWordWrap(True)
@@ -4985,6 +5020,53 @@ class PPEDockWidget(QDockWidget):
         self.zone_show_check.setVisible(False)
         self.zone_show_check.toggled.connect(self._show_zone_layer)
         box.addWidget(self.zone_show_check)
+        # 4.15.0: smooth borders, row-aware zones, click to fix, save and load
+        self.zone_blend_check = QCheckBox("Smooth zone borders")
+        self.zone_blend_check.setChecked(True)
+        self.zone_blend_check.setToolTip(
+            "Where two crop zones meet, their thresholds blend over {:.1f} m, so the finalized mask has no hard step"
+            " at the border. Bare ground keeps its own threshold. The live preview shows hard borders.".format(
+                ZONE_BLEND_M
+            )
+        )
+        self.zone_blend_check.setVisible(False)
+        self.zone_blend_check.toggled.connect(lambda _on: self._update_stale_note())
+        box.addWidget(self.zone_blend_check)
+        self.zone_rows_check = QCheckBox("Follow the crop rows")
+        self.zone_rows_check.setToolTip(
+            "PPE finds the row direction and spacing. Faint pixels on a row line count a little more, pixels between"
+            " rows a little less. Where no rows show (closed canopy, roads) nothing changes. Takes a few seconds."
+        )
+        self.zone_rows_check.setVisible(False)
+        self.zone_rows_check.toggled.connect(self._zone_rows_toggled)
+        box.addWidget(self.zone_rows_check)
+        tools = QHBoxLayout()
+        tools.setSpacing(6)
+        self.zone_fix_button = QPushButton("Click to fix")
+        self.zone_fix_button.setProperty("secondary", True)
+        self.zone_fix_button.setCheckable(True)
+        self.zone_fix_button.setToolTip(
+            "Click a spot on the map that PPE got wrong. Left click: it is a plant. Right click: it is soil. PPE moves"
+            " only that zone's slider, just enough. Esc or click the button again to stop."
+        )
+        self.zone_fix_button.toggled.connect(self._zone_fix_toggled)
+        self.zone_save_button = QPushButton("Save zones…")
+        self.zone_save_button.setProperty("secondary", True)
+        self.zone_save_button.setToolTip("Save the number of zones and every zone's slider, for the next flight")
+        self.zone_save_button.clicked.connect(self._save_zone_settings)
+        self.zone_load_button = QPushButton("Load zones…")
+        self.zone_load_button.setProperty("secondary", True)
+        self.zone_load_button.setToolTip("Use saved zone settings as the starting point for this image")
+        self.zone_load_button.clicked.connect(self._load_zone_settings)
+        tools.addWidget(self.zone_fix_button)
+        tools.addWidget(self.zone_save_button)
+        tools.addWidget(self.zone_load_button)
+        box.addLayout(tools)
+        self.zone_fix_status = QLabel("")
+        self.zone_fix_status.setWordWrap(True)
+        self.zone_fix_status.setObjectName("ppeHint")
+        self.zone_fix_status.setVisible(False)
+        box.addWidget(self.zone_fix_status)
         self.zonal_status = QLabel("")
         self.zonal_status.setWordWrap(True)
         self.zonal_status.setObjectName("ppeHint")
@@ -5007,12 +5089,206 @@ class PPEDockWidget(QDockWidget):
         self.zone_count.setEnabled(on and ready)
         self.zone_button.setText(("Remake with {} zones" if have else "Make {} zones").format(self.zone_count.value()))
         self.zone_button.setVisible(on)
-        self.zone_button.setEnabled(on and ready and have != self.zone_count.value())
+        crop_zones = sum(1 for z in (self.result or {}).get("zones") or [] if not z.get("bare"))
+        self.zone_button.setEnabled(on and ready and crop_zones != self.zone_count.value())
         # 4.14.1: undo is always one visible click while zones are on the map
         self.zone_undo_button.setVisible(bool(have))
         self.zone_undo_button.setEnabled(bool(have) and ready)
         self.zone_show_check.setVisible(bool(have))
         self.zonal_check.setEnabled(ready)
+        self._zone_options_visible()
+
+    def _zones_shown(self):
+        return bool(getattr(self, "zone_info", None)) and any(row.get("zone") for row in self.crop_rows)
+
+    def _zone_options_visible(self):
+        """The zone options show while zones are on the map; Click to fix and Load also work without zones."""
+        if not hasattr(self, "zone_blend_check"):
+            return
+        have = bool(self._zones_in_result())
+        ready = bool((self.result or {}).get("vote_path")) and not self._busy and not self._locked()
+        for w in (self.zone_blend_check, self.zone_rows_check, self.zone_save_button):
+            w.setVisible(have)
+        self.zone_save_button.setEnabled(have and self._zones_shown())
+        self.zone_rows_check.setEnabled(have and ready)
+        self.zone_fix_button.setEnabled(ready)
+        self.zone_load_button.setEnabled(ready)
+        if hasattr(self, "check_make_button"):
+            done = bool((self.result or {}).get("vote_path")) and not self._busy
+            self.check_make_button.setEnabled(done)
+            self.check_score_button.setEnabled(done)
+        if not ready and self.zone_fix_button.isChecked():
+            self.zone_fix_button.setChecked(False)
+
+    def _zone_rows_toggled(self, _on):
+        """Row-aware zones: the zone areas are prepared again (rows found, preview and curves follow)."""
+        if self._zones_shown() or any(row.get("zone") for row in self.crop_rows):
+            self._request_zones()
+
+    def _use_zone_suggestion(self, row):
+        s = row.get("suggested")
+        if s is None or self._locked():
+            return
+        row["slider"].setValue(int(round(100 * s)))
+
+    # 4.15.0: click to fix --------------------------------------------------------------------------------------
+    def _zone_fix_toggled(self, on):
+        canvas = self.iface.mapCanvas() if self.iface is not None else None
+        tool = getattr(self, "_fix_tool", None)
+        if not on:
+            self._fix_tool = None
+            if canvas is not None and tool is not None and canvas.mapTool() is tool:
+                prev = getattr(self, "_fix_prev_tool", None)
+                if prev is not None:
+                    canvas.setMapTool(prev)
+                else:
+                    canvas.unsetMapTool(tool)
+            self.zone_fix_status.setVisible(bool(self.zone_fix_status.text()))
+            return
+        if canvas is None or not (self.result or {}).get("vote_path"):
+            self.zone_fix_button.setChecked(False)
+            return
+        from .plant_edit import SpotFixTool
+
+        self._fix_prev_tool = canvas.mapTool()
+        tool = SpotFixTool(canvas, self.result["vote_path"])
+        tool.clicked.connect(self._spot_fixed)
+        tool.done.connect(lambda: self.zone_fix_button.setChecked(False))
+        self._fix_tool = tool
+        canvas.setMapTool(tool)
+        canvas.setFocus()
+        self.zone_fix_status.setText(
+            "Click a spot PPE got wrong. Left click: it is a plant. Right click: it is soil."
+        )
+        self.zone_fix_status.setVisible(True)
+
+    def _spot_fixed(self, x, y, want_plant):
+        """Move the slider of the zone under the click (or the main slider) just enough to fix that spot."""
+        info = self.zone_info if self._zones_shown() else None
+        path = (info or {}).get("preview_path") or self.result.get("vote_path")
+        spot = read_spot(path, x, y, by_zone=bool(info))
+        if spot is None:
+            self.zone_fix_status.setText("That spot is outside the image.")
+            return
+        zone, vote = spot
+        rows = (info or {}).get("rows") or []
+        row = rows[zone - 1] if info and 1 <= zone <= len(rows) else None
+        slider = row["slider"] if row is not None and not self.same_threshold.isChecked() else self.threshold_slider
+        now = slider.value() / 100.0
+        new = threshold_to_fix(vote, now, want_plant)
+        what = "plant" if want_plant else "soil"
+        where = row["name"].text().strip() if row is not None else "the image"
+        if new is None:
+            self.zone_fix_status.setText(
+                "This spot is already {} at {:.2f} in {}.".format(what, now, where)
+                if (vote >= now - 0.05) == want_plant
+                else "This spot cannot be made {} with the slider alone (its vote is {:.2f}).".format(what, vote)
+            )
+            return
+        before = self.canopy_value.text()
+        slider.setValue(int(round(100 * new)))
+        self.zone_fix_status.setText(
+            "{}: {:.2f} → {:.2f}, so this spot is {} now. Every similar spot in {} changes with it (plant cover"
+            " {} → {}).".format(where, now, new, what, "that zone" if row is not None else "the image", before,
+                                self.canopy_value.text())
+        )
+
+    # 4.15.0: save and load zone settings ---------------------------------------------------------------------
+    def zone_settings(self):
+        rows = (self.zone_info or {}).get("rows") or []
+        return {
+            "ppe_zone_settings": 1,
+            "plugin_version": PLUGIN_VERSION,
+            "zones": len(rows),
+            "crop_zones": sum(1 for row in rows if not row.get("bare")),
+            "threshold": self.threshold(),
+            "names": self.zone_names(),
+            "thresholds": self.zone_thresholds()[1:],
+            "bare": [bool(row.get("bare")) for row in rows],
+            "smooth_borders": self.zone_blend_check.isChecked(),
+            "follow_rows": self.zone_rows_check.isChecked(),
+            "image": self.image_name(),
+        }
+
+    def _save_zone_settings(self):
+        if not self._zones_shown():
+            return
+        start = os.path.join(self.output_path.text().strip() or os.path.expanduser("~"), "ppe_zones.json")
+        path, _ = QFileDialog.getSaveFileName(self, "Save zone settings", start, "PPE zone settings (*.json)")
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self.zone_settings(), f, indent=2)
+        except OSError as err:
+            QMessageBox.warning(self, "PPE", "Could not save the zone settings: {}".format(err))
+            return
+        self.zone_fix_status.setText("Zone settings saved: {}".format(os.path.basename(path)))
+        self.zone_fix_status.setVisible(True)
+
+    def _load_zone_settings(self):
+        start = self.output_path.text().strip() or os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(self, "Load zone settings", start, "PPE zone settings (*.json)")
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not data.get("ppe_zone_settings"):
+                raise ValueError("not a PPE zone settings file")
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "PPE", "Could not load the zone settings: {}".format(err))
+            return
+        self.zone_blend_check.setChecked(bool(data.get("smooth_borders", True)))
+        n = int(data.get("crop_zones") or 0)
+        have = [row for row in (self.zone_info or {}).get("rows") or [] if not row.get("bare")]
+        if self._zones_shown() and len(have) == n:
+            self.zone_rows_check.blockSignals(True)
+            self.zone_rows_check.setChecked(bool(data.get("follow_rows")))
+            self.zone_rows_check.blockSignals(False)
+            self._apply_zone_settings(data)
+            if bool(data.get("follow_rows")) != bool(self.zone_info.get("rows_path")):
+                self._pending_zone_settings = data
+                self._request_zones()
+            return
+        if not 2 <= n <= 12:
+            QMessageBox.warning(self, "PPE", "The file holds no zones to load.")
+            return
+        # make the same number of zones first; the sliders follow once they are ready
+        self._pending_zone_settings = data
+        self.zone_rows_check.blockSignals(True)
+        self.zone_rows_check.setChecked(bool(data.get("follow_rows")))
+        self.zone_rows_check.blockSignals(False)
+        self.zonal_check.blockSignals(True)
+        self.zonal_check.setChecked(True)
+        self.zonal_check.blockSignals(False)
+        self.zone_count.setValue(n)
+        self.zone_fix_status.setText(
+            "Making {} zones as in {}; their sliders follow when the zones are ready.".format(n, os.path.basename(path))
+        )
+        self.zone_fix_status.setVisible(True)
+        self._make_zones()
+
+    def _apply_zone_settings(self, data):
+        """Zones are matched by order (palest to greenest), bare ground with bare ground."""
+        rows = (self.zone_info or {}).get("rows") or []
+        crops = [row for row in rows if not row.get("bare")]
+        bares = [row for row in rows if row.get("bare")]
+        flags = list(data.get("bare") or [])
+        values = list(data.get("thresholds") or [])
+        saved_crop = [t for t, b in zip(values, flags + [False] * len(values)) if not b]
+        saved_bare = [t for t, b in zip(values, flags + [False] * len(values)) if b]
+        self.same_threshold.setChecked(False)
+        for group, saved in ((crops, saved_crop), (bares, saved_bare)):
+            for row, t in zip(group, saved):
+                row.pop("fresh", None)
+                row["slider"].setValue(int(round(100 * float(t))))
+        self.append_log("Zone settings loaded: {} sliders set.".format(min(len(crops), len(saved_crop))
+                                                                       + min(len(bares), len(saved_bare))))
+        self.zone_fix_status.setText("Zone settings loaded: every zone starts at its saved slider.")
+        self.zone_fix_status.setVisible(True)
 
     def _zonal_toggled(self, on):
         """Ticking only shows the zone controls; unticking while zones are shown undoes them."""
@@ -5046,6 +5322,187 @@ class PPEDockWidget(QDockWidget):
         """Run PPE again with (or without) zones; the result comes back to this tab."""
         self._zones_run = True
         self._emit_generate()
+
+    # 4.15.0: check the mask with hand labels ------------------------------------------------------------------
+    def _check_box(self):
+        frame = QFrame()
+        frame.setObjectName("card")
+        box = QVBoxLayout(frame)
+        box.setContentsMargins(14, 12, 14, 12)
+        box.setSpacing(6)
+        title = QLabel("Check with your own labels")
+        title.setObjectName("cardTitle")
+        box.addWidget(title)
+        hint = QLabel(
+            "Judge the mask with numbers instead of by eye. "
+            "Make points: PPE scatters {} points evenly over the zones (or the image) and shows them on the map. "
+            "Zoom to each point and type plant or soil in its label field (attribute table, or the Identify tool), "
+            "then save the layer. "
+            "Score: you see how often the mask agrees with you, zone by zone, and which slider value your labels "
+            "favour. "
+            "The points are saved in the image's output folder, so you can label them over several sessions.".format(
+                CHECK_POINTS
+            )
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("ppeHint")
+        box.addWidget(hint)
+        line = QHBoxLayout()
+        line.setSpacing(6)
+        self.check_make_button = QPushButton("Make {} points".format(CHECK_POINTS))
+        self.check_make_button.setProperty("secondary", True)
+        self.check_make_button.clicked.connect(self._make_check_points)
+        self.check_score_button = QPushButton("Score my labels")
+        self.check_score_button.setProperty("secondary", True)
+        self.check_score_button.clicked.connect(self._score_check_points)
+        line.addWidget(self.check_make_button)
+        line.addWidget(self.check_score_button)
+        box.addLayout(line)
+        self.check_status = QLabel("")
+        self.check_status.setWordWrap(True)
+        self.check_status.setObjectName("ppeHint")
+        self.check_status.setTextFormat(Qt.TextFormat.RichText)
+        self.check_status.setVisible(False)
+        box.addWidget(self.check_status)
+        self.check_apply_button = QPushButton("Use the sliders your labels favour")
+        self.check_apply_button.setProperty("secondary", True)
+        self.check_apply_button.setVisible(False)
+        self.check_apply_button.clicked.connect(self._use_label_thresholds)
+        box.addWidget(self.check_apply_button)
+        return frame
+
+    def _check_points_path(self):
+        out = self.output_path.text().strip()
+        name = self.image_name()
+        return os.path.join(out, name, "ppe_check_points.gpkg") if out and name else ""
+
+    def _check_source(self):
+        """(raster to read, by zone, thresholds): the zone preview with the zone sliders, or the vote."""
+        if self._zones_shown() and self.zone_info.get("preview_path"):
+            return self.zone_info["preview_path"], True, self.zone_thresholds()
+        return (self.result or {}).get("vote_path", ""), False, [self.threshold()]
+
+    def _make_check_points(self):
+        path = self._check_points_path()
+        source, by_zone, _t = self._check_source()
+        if not path or not source:
+            return
+        if os.path.exists(path):
+            try:
+                labelled = len(read_labels(path)[0])
+            except Exception:
+                labelled = 0
+            if labelled:
+                answer = QMessageBox.question(
+                    self,
+                    "PPE",
+                    "{} already holds {} labelled points. Replace them with new points?".format(
+                        os.path.basename(path), labelled
+                    ),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    self._show_check_layer(path)
+                    return
+        try:
+            from .layer_utils import remove_role
+
+            remove_role("check_points")  # the file is replaced: let go of it first
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            made = make_check_points(source, path, by_zone=by_zone)
+        except Exception as err:
+            QMessageBox.warning(self, "PPE", "Could not make the points: {}".format(err))
+            return
+        self._show_check_layer(path)
+        self.check_status.setText(
+            "{} points made{}. Type plant or soil in each point's label, save the layer, then Score.".format(
+                made["points"], ", spread evenly over the {} zones".format(len(made["per_zone"])) if by_zone else ""
+            )
+        )
+        self.check_status.setVisible(True)
+        self.check_apply_button.setVisible(False)
+
+    def _show_check_layer(self, path):
+        try:
+            from .layer_utils import show_check_points
+
+            layer = show_check_points(path)
+            if layer is not None:
+                layer.startEditing()
+        except Exception as err:
+            self.append_log("Could not show the points: {}".format(err))
+
+    def _score_check_points(self):
+        from qgis.core import QgsProject
+
+        path = self._check_points_path()
+        for layer in QgsProject.instance().mapLayers().values():
+            if layer.customProperty(ROLE_KEY, "") == "check_points":
+                if layer.isEditable() and layer.isModified():
+                    layer.commitChanges(False)  # keep editing on: labelling goes on after a score
+                path = layer.source().split("|")[0]
+        if not path or not os.path.exists(path):
+            start = self.output_path.text().strip() or os.path.expanduser("~")
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Labelled points (field label: plant or soil)", start, PLOT_FILE_FILTER
+            )
+            if not path:
+                return
+        source, by_zone, thresholds = self._check_source()
+        try:
+            r = score_labels(path, source, thresholds, by_zone=by_zone)
+        except Exception as err:
+            self.check_status.setText(html_escape(str(err)))
+            self.check_status.setVisible(True)
+            return
+        self._label_score = r
+        names = self.zone_names() if by_zone else []
+        items = []
+        for z in r["zones"]:
+            name = names[z["zone"] - 1] if by_zone and 1 <= z["zone"] <= len(names) else "Image"
+            if by_zone and z["zone"] == 0:
+                name = "Outside the zones"
+            found = "—" if z["plants_found"] is None else "{:.0f} %".format(z["plants_found"])
+            right = "—" if z["plant_calls_right"] is None else "{:.0f} %".format(z["plant_calls_right"])
+            better = (
+                "; your labels favour {:.2f} ({:.0f} %)".format(z["best_threshold"], z["best_agreement"])
+                if z["best_agreement"] > z["agreement"] + 1e-9
+                else ""
+            )
+            items.append(
+                "<li><b>{}</b>: {:.0f} % of {} points agree at {:.2f} · plants found {} · plant calls right {}{}</li>"
+                .format(html_escape(name), z["agreement"], z["points"], z["threshold"], found, right, better)
+            )
+        few = " Label more points for firmer numbers (about 20 per zone)." if r["points"] < 20 * len(r["zones"]) else ""
+        self.check_status.setText(
+            "<b>{:.0f} % of your {} labelled points agree with the mask.</b>{}"
+            "<ul style='margin-top:2px; margin-bottom:0px; -qt-list-indent:1;'>{}</ul>".format(
+                r["agreement"], r["points"], html_escape(few), "".join(items)
+            )
+        )
+        self.check_status.setVisible(True)
+        self.check_apply_button.setVisible(
+            any(z["best_agreement"] > z["agreement"] + 1e-9 for z in r["zones"]) and not self._locked()
+        )
+        self.append_log(
+            "Hand labels: {} points, {:.1f} % agree with the mask.".format(r["points"], r["agreement"])
+        )
+
+    def _use_label_thresholds(self):
+        r = getattr(self, "_label_score", None)
+        if not r or self._locked():
+            return
+        rows = (self.zone_info or {}).get("rows") or [] if self._zones_shown() else []
+        for z in r["zones"]:
+            if z["best_agreement"] <= z["agreement"] + 1e-9:
+                continue
+            if rows and 1 <= z["zone"] <= len(rows):
+                rows[z["zone"] - 1]["slider"].setValue(int(round(100 * z["best_threshold"])))
+            elif not rows:
+                self.threshold_slider.setValue(int(round(100 * z["best_threshold"])))
+        self.check_apply_button.setVisible(False)
+        self._score_check_points()
 
     def _crops_box(self):
         frame = QFrame()
@@ -5109,6 +5566,14 @@ class PPEDockWidget(QDockWidget):
         value = QLabel("{:.2f}".format(slider.value() / 100.0))
         canopy = QLabel("—")
         canopy.setObjectName("ppeHint")
+        # 4.15.0: a zone's one-line summary (share of the field, plant now, PPE's suggestion) and a way back to it
+        summary = QLabel("")
+        summary.setObjectName("ppeHint")
+        summary.setWordWrap(True)
+        summary.setVisible(False)
+        suggest = QToolButton()
+        suggest.setText("↺")
+        suggest.setVisible(False)
         grid.addWidget(edit, 0, 0)
         grid.addWidget(draw, 0, 1)
         grid.addWidget(status, 0, 2)
@@ -5116,6 +5581,8 @@ class PPEDockWidget(QDockWidget):
         grid.addWidget(slider, 1, 0, 1, 2)
         grid.addWidget(value, 1, 2)
         grid.addWidget(canopy, 1, 3)
+        grid.addWidget(summary, 2, 0, 1, 3)
+        grid.addWidget(suggest, 2, 3)
         grid.setColumnStretch(0, 1)
         row = {
             "frame": frame,
@@ -5126,9 +5593,13 @@ class PPEDockWidget(QDockWidget):
             "slider": slider,
             "value": value,
             "canopy": canopy,
+            "summary": summary,
+            "suggest": suggest,
+            "suggested": None,
             "geometry": None,
         }
         self.crop_rows.append(row)
+        suggest.clicked.connect(lambda: self._use_zone_suggestion(row))
         self.crop_list.addWidget(frame)
         draw.clicked.connect(lambda: self._draw_crop(row))
         remove.clicked.connect(lambda: self._remove_crop(row))
@@ -5306,9 +5777,15 @@ class PPEDockWidget(QDockWidget):
                 "pale_path": self.result.get("pale_plant_path", ""),
                 "output_dir": self.result.get("run_dir") or os.path.dirname(self.result["vote_path"]),
                 "crop_areas": [
-                    {"name": row["name"].text().strip() or "crop {}".format(i + 1), "wkt": row["geometry"].asWkt()}
+                    {
+                        "name": row["name"].text().strip() or "crop {}".format(i + 1),
+                        "wkt": row["geometry"].asWkt(),
+                        "bare": bool(row.get("bare")),
+                    }
                     for i, row in enumerate(rows)
                 ],
+                "follow_rows": bool(self.zone_rows_check.isChecked() and any(row.get("zone") for row in rows)),
+                "threshold": self.threshold(),
             }
         )
 
@@ -5324,8 +5801,23 @@ class PPEDockWidget(QDockWidget):
             return  # the outlines changed while preparing
         self.zone_info = dict(result)
         self.zone_info["rows"] = rows
-        for row in rows:
+        suggested = list(result.get("zone_suggested") or [])
+        pending = getattr(self, "_pending_zone_settings", None)
+        for k, row in enumerate(rows, start=1):
             row["slider"].setEnabled(not self.same_threshold.isChecked())
+            s = suggested[k] if k < len(suggested) else None
+            row["suggested"] = s
+            if row.get("zone") and s is not None:
+                row["suggest"].setToolTip("Back to PPE's suggestion for this zone ({:.2f})".format(s))
+            if row.pop("fresh", False) and s is not None and pending is None:
+                row["slider"].blockSignals(True)
+                row["slider"].setValue(int(round(100 * s)))
+                row["slider"].blockSignals(False)
+                row["value"].setText("{:.2f}".format(s))
+        if pending is not None:
+            self._pending_zone_settings = None
+            self._apply_zone_settings(pending)
+        self._zone_options_visible()
         self.crop_progress.setValue(100)
         self.crop_progress.setFormat("Crop areas ready")
         self._threshold_changed(self.threshold_slider.value())
@@ -5389,9 +5881,25 @@ class PPEDockWidget(QDockWidget):
             return
         curves = self.zone_info["zone_curves"]
         thresholds = self.zone_thresholds()
+        pixels = self.zone_info.get("zone_pixels") or []
+        total = float(sum(pixels[1:])) if len(pixels) > 1 else 0.0
         for k, row in enumerate(self.zone_info["rows"], start=1):
             value = canopy_at([(t, c) for t, c in curves[k] if c is not None], thresholds[k])
             row["canopy"].setText("—" if value is None else "{:.1f} %".format(value))
+            if row.get("zone"):
+                share = 100.0 * pixels[k] / total if total and k < len(pixels) else None
+                s = row.get("suggested")
+                parts = []
+                if share is not None:
+                    parts.append("{:.0f} % of the field".format(share))
+                if value is not None:
+                    parts.append("{:.1f} % plant".format(value))
+                if s is not None:
+                    parts.append("suggested {:.2f}".format(s) if abs(s - thresholds[k]) > 1e-6 else "✓ suggested")
+                row["canopy"].setVisible(False)  # the summary says it
+                row["summary"].setText(" · ".join(parts))
+                row["summary"].setVisible(bool(parts))
+                row["suggest"].setVisible(s is not None and abs(s - thresholds[k]) > 1e-6)
 
     def _whole_canopy(self, main_threshold):
         curves = self.zone_info["zone_curves"]

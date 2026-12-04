@@ -7,6 +7,7 @@ import math
 import threading
 import os
 import re
+import shutil
 import time
 from datetime import datetime
 
@@ -1313,6 +1314,11 @@ def mark_sparse_spots(vote_path, findings_path, threshold, block_px):
 # 255 = not labelled (the voters disagree, or no data). Tested on PhenoBench (sugar beet, RGB): a small
 # U-Net trained on these labels alone reached 94.7 IoU on unseen images, against 95.4 with hand labels.
 LABEL_PLANT_VOTE = 1.0
+# 4.15.0: every raster PPE writes is compressed with the fastest DEFLATE level on all cores. The values are the same;
+# the files are a little bigger, and writing them takes a fraction of the time (confident labels 1.9 -> 0.1 s on a
+# 48-megapixel field).
+_SAMPLE_CACHE = {}  # 4.15.0: the last fitting sample read (see NativePPEEngine._sample_bands)
+FAST_TIFF = ["TILED=YES", "COMPRESS=DEFLATE", "ZLEVEL=1", "NUM_THREADS=ALL_CPUS", "BIGTIFF=IF_SAFER"]
 LABEL_SOIL_VOTE = 0.1
 
 
@@ -1320,8 +1326,7 @@ def write_confident_labels(vote_path, out_path, block_rows=512):
     """Write the confident-labels raster next to the vote; returns the share of valid pixels per label."""
     v_ds = safe_gdal_open(vote_path)
     width, height = v_ds.RasterXSize, v_ds.RasterYSize
-    opts = ["TILED=YES", "COMPRESS=DEFLATE", "BIGTIFF=IF_SAFER"]
-    out = gdal.GetDriverByName("GTiff").Create(out_path, width, height, 1, gdal.GDT_Byte, options=opts)
+    out = gdal.GetDriverByName("GTiff").Create(out_path, width, height, 1, gdal.GDT_Byte, options=FAST_TIFF)
     out.SetGeoTransform(v_ds.GetGeoTransform())
     out.SetProjection(v_ds.GetProjection())
     band = out.GetRasterBand(1)
@@ -1329,16 +1334,25 @@ def write_confident_labels(vote_path, out_path, block_rows=512):
     n = np.zeros(3, np.int64)
     for y in range(0, height, block_rows):
         h = min(block_rows, height - y)
-        v = v_ds.GetRasterBand(1).ReadAsArray(0, y, width, h)
-        valid = (v != NODATA) & np.isfinite(v) & (v >= 0) & (v <= 1)
-        lab = np.full(v.shape, 255, np.uint8)
-        lab[valid & (v <= LABEL_SOIL_VOTE)] = 0
-        lab[valid & (v >= LABEL_PLANT_VOTE)] = 1
+        lab, counts = confident_block(v_ds.GetRasterBand(1).ReadAsArray(0, y, width, h))
         band.WriteArray(lab, 0, y)
-        n += [int((lab == 1).sum()), int((lab == 0).sum()), int((valid & (lab == 255)).sum())]
+        n += counts
     band.FlushCache()
     out = None
     v_ds = None
+    return confident_summary(out_path, n)
+
+
+def confident_block(v):
+    """Confident labels of one block of votes, and how many pixels are plant, soil and not labelled."""
+    valid = (v != NODATA) & np.isfinite(v) & (v >= 0) & (v <= 1)
+    lab = np.full(v.shape, 255, np.uint8)
+    lab[valid & (v <= LABEL_SOIL_VOTE)] = 0
+    lab[valid & (v >= LABEL_PLANT_VOTE)] = 1
+    return lab, np.array([int((lab == 1).sum()), int((lab == 0).sum()), int((valid & (lab == 255)).sum())], np.int64)
+
+
+def confident_summary(out_path, n):
     total = max(1, int(n.sum()))
     return {
         "path": out_path,
@@ -1346,6 +1360,503 @@ def write_confident_labels(vote_path, out_path, block_rows=512):
         "soil_pct": 100.0 * n[1] / total,
         "unlabelled_pct": 100.0 * n[2] / total,
     }
+
+
+# 4.15.0: per-zone starting points, smooth zone borders and row-aware zones (all on the Review tab, after a run).
+ZONE_SUGGEST_RANGE = (0.30, 0.80)  # the suggestion for a zone stays in this range of the slider
+ZONE_BLEND_M = 1.5  # zone borders: thresholds blend over this many metres across a border between crop zones
+ROW_BONUS = 0.08  # row-aware zones: votes on a row line count this much more, between rows this much less
+ROW_CELL_M = 4.0  # the rows' position (phase) is measured in cells of this size, so slightly bent rows still fit
+ROW_MIN_PERIOD_M, ROW_MAX_PERIOD_M = 0.25, 1.6  # crop rows PPE looks for: 25 cm to 1.6 m apart
+
+
+def zone_suggestions(curves, reference=0.5, low=ZONE_SUGGEST_RANGE[0], high=ZONE_SUGGEST_RANGE[1]):
+    """4.15.0: a starting threshold for each zone from its own canopy curve: the setting where the zone's mask changes
+    least when the slider moves 0.05 either way (the steadiest point between plant and soil), nearest to `reference`
+    when several are as steady. Works for camera RGB images too (it needs no NIR). None for a zone without pixels.
+    curves: one list of (threshold, canopy %) per zone, as prepare_crop_areas returns them."""
+    out = []
+    for curve in curves:
+        pts = {round(float(t), 2): c for t, c in curve if c is not None}
+        if not pts:
+            out.append(None)
+            continue
+        best = None
+        for t in np.round(np.arange(low, high + 1e-9, 0.01), 2):
+            a, b = pts.get(round(t - 0.05, 2)), pts.get(round(t + 0.05, 2))
+            if a is None or b is None:
+                continue
+            change = abs(a - b)  # percent of the zone's pixels that switch within +-0.05
+            score = (round(change, 1), abs(t - reference))
+            if best is None or score < best[0]:
+                best = (score, float(t))
+        out.append(best[1] if best else None)
+    return out
+
+
+def _box_sum(a, r):
+    """Sum over a (2r+1) x (2r+1) window with zeros outside (cumulative sums: the cost does not grow with r)."""
+    if r <= 0:
+        return a.astype(np.float64)
+    p = np.pad(a.astype(np.float64), ((r + 1, r), (r + 1, r)))
+    c = np.cumsum(np.cumsum(p, 0), 1)
+    n = 2 * r + 1
+    return c[n:, n:] - c[:-n, n:] - c[n:, :-n] + c[:-n, :-n]
+
+
+def blend_cuts(z, cut, crop_lut, r):
+    """4.15.0: per-pixel cut-off where zone thresholds blend across borders between crop zones (bare ground and
+    pixels outside every zone keep their own). Where all crop zones within r pixels share a threshold the value is
+    exactly the zone's, so equal thresholds give the same mask as before."""
+    own = cut[z]
+    crop = crop_lut[z]
+    if r <= 0 or not crop.any():
+        return own
+    w = np.maximum(_box_sum(crop.astype(np.float64), r), 1e-12)
+    c = np.where(crop, own, 0.0)
+    t = _box_sum(c, r) / w
+    var = _box_sum(c * c, r) / w - t * t
+    mixed = crop & (var > 1e-10)  # thresholds differ within reach (they differ by 0.01 or more)
+    return np.where(mixed, t, own)
+
+
+def fit_rows(vote, crop, pixel_m):
+    """4.15.0: crop rows in the vote. vote: 2-D votes (NaN = no data) on a grid of pixel_m metres; crop: where rows
+    may be (crop zones). Finds the row direction and spacing over the field (FFT, refined by phase coherence), then
+    the rows' position in cells of ROW_CELL_M, with how clearly rows show there (0..1). Returns a dict, or None when
+    no clear rows are seen."""
+    v = np.where(crop & np.isfinite(vote), vote, np.nan).astype(np.float64)
+    ok = np.isfinite(v)
+    if ok.sum() < 20000:
+        return None
+    H, W = v.shape
+    n = 256 if (H // 256) * (W // 256) >= 4 else (128 if min(H, W) >= 128 else 0)
+    if not n:
+        return None
+    pmin, pmax = ROW_MIN_PERIOD_M / pixel_m, ROW_MAX_PERIOD_M / pixel_m
+    if pmin < 2.5:  # pixels too coarse to see rows
+        pmin = 2.5
+    if pmax <= pmin:
+        return None
+    win = np.outer(np.hanning(n), np.hanning(n))
+    power = np.zeros((n, n))
+    tiles = []
+    for y in range(0, H - n + 1, n):
+        for x in range(0, W - n + 1, n):
+            t = v[y: y + n, x: x + n]
+            o = np.isfinite(t)
+            if o.mean() < 0.4:
+                continue
+            t = np.where(o, t - np.nanmean(t), 0.0)
+            if t.std() < 0.05:
+                continue  # closed canopy or bare: nothing to see
+            tiles.append((y, x))
+    if len(tiles) < 2:
+        return None
+    rng = np.random.default_rng(0)
+    pick = [tiles[i] for i in sorted(rng.choice(len(tiles), min(12, len(tiles)), replace=False))]
+    for y, x in pick:
+        t = v[y: y + n, x: x + n]
+        t = np.where(np.isfinite(t), t - np.nanmean(t), 0.0)
+        power += np.abs(np.fft.fft2(t * win)) ** 2
+    ky, kx = np.meshgrid(np.fft.fftfreq(n), np.fft.fftfreq(n), indexing="ij")
+    r = np.sqrt(kx * kx + ky * ky)
+    band = (r >= 1.0 / pmax) & (r <= 1.0 / pmin) & (ky >= 0)
+    if not band.any():
+        return None
+    pw = np.where(band, power, 0.0)
+    i = int(np.argmax(pw))
+    fy, fx = float(ky.flat[i]), float(kx.flat[i])
+    # how much the peak stands out of the band: rows give a sharp peak, texture a flat spread
+    if pw.flat[i] < 8.0 * float(np.median(power[band])):
+        return None
+    ang = math.atan2(fy, fx)
+    period = 1.0 / math.hypot(fx, fy)
+
+    def coherence(a, p):
+        nx, ny = math.cos(a), math.sin(a)
+        total = 0.0
+        for y, x in pick:
+            t = v[y: y + n, x: x + n]
+            o = np.isfinite(t)
+            w = np.where(o, t - np.nanmean(t), 0.0)
+            yy, xx = np.mgrid[y: y + n, x: x + n]
+            total += abs(np.sum(w * np.exp(-2j * np.pi * (xx * nx + yy * ny) / p))) / max(np.abs(w).sum(), 1e-9)
+        return total
+
+    best = (coherence(ang, period), ang, period)
+    for da, dp in ((0.004, 0.01), (0.001, 0.0025)):  # refine the angle (radians) and the period (share)
+        improved = True
+        while improved:
+            improved = False
+            for a2, p2 in (
+                (best[1] + da, best[2]),
+                (best[1] - da, best[2]),
+                (best[1], best[2] * (1 + dp)),
+                (best[1], best[2] * (1 - dp)),
+            ):
+                c = coherence(a2, p2)
+                if c > best[0] + 1e-9:
+                    best = (c, a2, p2)
+                    improved = True
+    _c, ang, period = best
+    nx, ny = math.cos(ang), math.sin(ang)
+    cell = max(8, int(round(ROW_CELL_M / pixel_m)))
+    gh, gw = -(-H // cell), -(-W // cell)
+    # every cell at once: sums of w * exp(-i theta) and of |w| per cell (w = vote minus the cell's mean)
+    o = np.isfinite(v)
+    cid = (np.arange(H) // cell)[:, None] * gw + (np.arange(W) // cell)[None, :]
+    ids = cid[o]
+    vals = v[o]
+    cnt = np.bincount(ids, minlength=gh * gw).astype(np.float64)
+    mean = np.bincount(ids, weights=vals, minlength=gh * gw) / np.maximum(cnt, 1)
+    w = vals - mean[ids]
+    yy, xx = np.nonzero(o)
+    theta = 2 * np.pi * (xx * nx + yy * ny) / period
+    re_ = np.bincount(ids, weights=w * np.cos(theta), minlength=gh * gw)
+    im_ = -np.bincount(ids, weights=w * np.sin(theta), minlength=gh * gw)
+    absw = np.bincount(ids, weights=np.abs(w), minlength=gh * gw)
+    rr = np.hypot(re_, im_) / np.maximum(absw, 1e-9)
+    enough = cnt >= 0.3 * cell * cell
+    phase = np.where(enough, np.arctan2(im_, re_), 0.0).reshape(gh, gw).astype(np.float32)
+    gate = np.where(enough, np.clip((rr - 0.15) / 0.25, 0.0, 1.0), 0.0).reshape(gh, gw).astype(np.float32)
+    if not (gate > 0).any():
+        return None
+    return {
+        "nx": nx,
+        "ny": ny,
+        "period_px": period,
+        "pixel_m": pixel_m,
+        "spacing_m": period * pixel_m,
+        "angle_deg": math.degrees(ang),
+        "cell_px": cell,
+        "phase": phase.tolist(),
+        "gate": gate.tolist(),
+        "rows_share": float((gate > 0.5).mean()),
+    }
+
+
+ROW_BINS = 32  # the vote's profile across a row is kept in this many steps from one row to the next
+
+
+def _row_theta(model, ys, xs):
+    """Position across the rows (radians, 0 = a row line) of model-grid points; also the cell of each point."""
+    phase = np.asarray(model["phase"], np.float32)
+    cell = model["cell_px"]
+    ci = np.clip((xs // cell).astype(int), 0, phase.shape[1] - 1)
+    cj = np.clip((ys // cell).astype(int), 0, phase.shape[0] - 1)
+    theta = 2 * np.pi * (xs[None, :] * model["nx"] + ys[:, None] * model["ny"]) / model["period_px"]
+    return np.mod(theta - phase[cj][:, ci], 2 * np.pi), cj, ci
+
+
+def row_profiles(model, vote):
+    """4.15.0: in each cell (ROW_CELL_M), the mean vote from one row to the next, scaled to -1 (between rows) .. +1
+    (the row line): thin pale rows get a narrow plus band, wide canopy rows a wide one, so the change follows the rows
+    actually there. Cells where the vote hardly changes across the rows (closed canopy, no rows) get none (zeros)."""
+    gate = np.asarray(model["gate"], np.float32)
+    H, W = vote.shape
+    cell = model["cell_px"]
+    gh, gw = gate.shape
+    theta, _cj, _ci = _row_theta(model, np.arange(H, dtype=np.float64), np.arange(W, dtype=np.float64))
+    b = np.minimum((theta / (2 * np.pi) * ROW_BINS).astype(int), ROW_BINS - 1)
+    cid = np.minimum(np.arange(H) // cell, gh - 1)[:, None] * gw + np.minimum(np.arange(W) // cell, gw - 1)[None, :]
+    m = np.isfinite(vote) & (gate.ravel()[cid] > 0)
+    key = cid[m] * ROW_BINS + b[m]
+    size = gh * gw * ROW_BINS
+    cnt = np.bincount(key, minlength=size).reshape(gh * gw, ROW_BINS)
+    tot = np.bincount(key, weights=vote[m], minlength=size).reshape(gh * gw, ROW_BINS)
+    prof = tot / np.maximum(cnt, 1)
+    prof = (prof + np.roll(prof, 1, 1) + np.roll(prof, -1, 1)) / 3.0  # smooth a little (it wraps round)
+    top, low = prof.max(1, keepdims=True), prof.min(1, keepdims=True)
+    mid = 0.5 * (top + low)
+    shape = np.clip((prof - mid) / np.maximum(0.5 * (top - low), 1e-9), -1.0, 1.0)
+    good = (cnt.sum(1) >= 15 * ROW_BINS) & (cnt.min(1) >= 5) & ((top - low)[:, 0] >= 0.1)
+    shape[~good] = 0.0
+    return shape.reshape(gh, gw, ROW_BINS).astype(np.float32)
+
+
+def row_bonus(model, y, h, width, full_pixel_m=None, strength=ROW_BONUS, zones=None):
+    """The vote change of row-aware zones for full-resolution rows y..y+h: +strength on a row line, -strength midway
+    between rows (as the cell's own profile across the rows says), faded where rows are unclear (model from fit_rows,
+    measured on a coarser grid)."""
+    fx = model.get("fx") or model["pixel_m"] / (full_pixel_m or model["pixel_m"])  # full pixels per model pixel
+    fy = model.get("fy") or fx
+    xs = (np.arange(width) + 0.5) / fx - 0.5
+    ys = (np.arange(y, y + h) + 0.5) / fy - 0.5
+    phase = np.asarray(model["phase"], np.float32)
+    gate = np.asarray(model["gate"], np.float32)
+    gh, gw = phase.shape
+    cell = model["cell_px"]
+    ci = np.clip((xs // cell).astype(np.int32), 0, gw - 1)
+    cj = np.clip((ys // cell).astype(np.int32), 0, gh - 1)
+    idx = (cj * gw)[:, None] + ci[None, :]
+    # position across the rows in cycles (0 = a row line), from the cell's own row phase
+    u = (ys * model["ny"] / model["period_px"]).astype(np.float32)[:, None] + (
+        xs * model["nx"] / model["period_px"]
+    ).astype(np.float32)[None, :]
+    u -= (phase / np.float32(2 * np.pi)).ravel()[idx]
+    u -= np.floor(u)
+    prof = model.get("_profiles")
+    if prof is None and model.get("profiles_path") and os.path.isfile(model["profiles_path"]):
+        prof = model["_profiles"] = np.load(model["profiles_path"])
+    if prof is None:
+        return (strength * gate.ravel()[idx] * np.cos(2 * np.pi * u)).astype(np.float32)
+    table = model.get("_table")
+    if table is None:
+        table = model["_table"] = (strength * gate[:, :, None] * prof).astype(np.float32).ravel()
+    b = np.minimum((u * ROW_BINS).astype(np.int32), ROW_BINS - 1)
+    return table[idx * ROW_BINS + b]
+
+
+def read_spot(path, x, y, by_zone=False):
+    """4.15.0 (click to fix): the vote at a map point (image coordinates): the median of the 3 x 3 pixels around it.
+    by_zone: path is the zone preview (vote + 10 x zone); returns (zone, vote) with the zone of the clicked pixel.
+    None outside the image or on no-data."""
+    ds = safe_gdal_open(path) if path and os.path.isfile(path) else None
+    if ds is None:
+        return None
+    gt = ds.GetGeoTransform()
+    inv = gdal.InvGeoTransform(gt)
+    if inv is None:
+        return None
+    px = int(math.floor(inv[0] + inv[1] * x + inv[2] * y))
+    py = int(math.floor(inv[3] + inv[4] * x + inv[5] * y))
+    if not (0 <= px < ds.RasterXSize and 0 <= py < ds.RasterYSize):
+        return None
+    x0, y0 = max(0, px - 1), max(0, py - 1)
+    w, h = min(ds.RasterXSize, px + 2) - x0, min(ds.RasterYSize, py + 2) - y0
+    a = ds.GetRasterBand(1).ReadAsArray(x0, y0, w, h).astype(np.float64)
+    centre = a[py - y0, px - x0]
+    if centre == NODATA or not np.isfinite(centre) or centre < 0:
+        return None
+    if by_zone:
+        zone = int(math.floor(centre / 10.0 + 1e-9))
+        same = (a != NODATA) & np.isfinite(a) & (np.floor(a / 10.0 + 1e-9) == zone)
+        return zone, float(np.median(a[same] - 10.0 * zone))
+    ok = (a != NODATA) & np.isfinite(a) & (a >= 0) & (a <= 1)
+    return 0, float(np.median(a[ok]))
+
+
+def threshold_to_fix(vote, now, want_plant, low=0.15, high=0.95):
+    """4.15.0 (click to fix): the slider value nearest to `now` that makes a pixel with this vote plant (or soil).
+    A pixel is plant when vote >= threshold - 0.05. None when it already is, or no slider value can do it."""
+    edge = math.floor((vote + 0.05) * 100 + 1e-6) / 100.0  # the highest threshold at which it is plant
+    if want_plant:
+        if vote >= max(0.0, now - 0.05) - 1e-9:
+            return None
+        return round(edge, 2) if edge >= low else None
+    if vote < max(0.0, now - 0.05) - 1e-9:
+        return None
+    t = round(edge + 0.01, 2)
+    return t if t <= high else None
+
+
+# 4.15.0: hand labels to measure the mask with numbers, not by eye
+CHECK_POINTS = 100
+PLANT_WORDS = ("plant", "p", "1", "yes", "y", "crop", "weed")
+SOIL_WORDS = ("soil", "s", "0", "no", "n", "ground", "bare")
+
+
+def make_check_points(path, out_path, n=CHECK_POINTS, by_zone=False, seed=None):
+    """Random points to label by hand (field 'label': plant or soil), spread evenly over the zones when by_zone (path
+    is then the zone preview, vote + 10 x zone), else over the image (path is the vote). The points carry no PPE
+    answer, so the labels are not swayed by it. Writes a GeoPackage; returns how many points per zone."""
+    ds = safe_gdal_open(path)
+    if ds is None:
+        raise ValueError("The result of this run is missing; run PPE again.")
+    W, H = ds.RasterXSize, ds.RasterYSize
+    gt = ds.GetGeoTransform()
+    f = max(1, int(math.ceil(math.sqrt(W * H / 4.0e6))))  # read at most about 4 million pixels to pick from
+    bx, by = max(1, W // f), max(1, H // f)
+    a = ds.GetRasterBand(1).ReadAsArray(buf_xsize=bx, buf_ysize=by).astype(np.float64)
+    ok = (a != NODATA) & np.isfinite(a) & (a >= 0)
+    zone = np.where(ok, np.floor(a / 10.0 + 1e-9), -1).astype(int) if by_zone else np.where(ok, 0, -1)
+    zones = sorted(int(z) for z in np.unique(zone[zone >= (1 if by_zone else 0)]))
+    if not zones:
+        raise ValueError("No pixels to place points on.")
+    rng = np.random.default_rng(seed)
+    per = [n // len(zones) + (1 if i < n % len(zones) else 0) for i in range(len(zones))]
+    picks = []
+    for z, k in zip(zones, per):
+        idx = np.flatnonzero(zone == z)
+        if not idx.size:
+            continue
+        for i in rng.choice(idx, size=min(k, idx.size), replace=False):
+            r, c = divmod(int(i), bx)
+            # a random full-resolution pixel inside the coarse cell, at its centre
+            px = min(W - 1, int(c * W / bx + rng.uniform(0, W / bx)))
+            py = min(H - 1, int(r * H / by + rng.uniform(0, H / by)))
+            x = gt[0] + (px + 0.5) * gt[1] + (py + 0.5) * gt[2]
+            y = gt[3] + (px + 0.5) * gt[4] + (py + 0.5) * gt[5]
+            picks.append((z, x, y))
+    rng.shuffle(picks)  # so the zones are not labelled one after the other
+    driver = ogr.GetDriverByName("GPKG")
+    if os.path.exists(out_path):
+        driver.DeleteDataSource(out_path)
+    out = driver.CreateDataSource(out_path)
+    srs = None
+    if ds.GetProjection():
+        srs = osr.SpatialReference()
+        srs.ImportFromWkt(ds.GetProjection())
+    layer = out.CreateLayer("ppe_check_points", srs=srs, geom_type=ogr.wkbPoint)
+    for name, kind in (("point", ogr.OFTInteger), ("zone", ogr.OFTInteger), ("label", ogr.OFTString)):
+        layer.CreateField(ogr.FieldDefn(name, kind))
+    counts = {}
+    layer.StartTransaction()
+    for i, (z, x, y) in enumerate(picks, start=1):
+        feat = ogr.Feature(layer.GetLayerDefn())
+        feat.SetField("point", i)
+        feat.SetField("zone", int(z))
+        feat.SetField("label", "")
+        g = ogr.Geometry(ogr.wkbPoint)
+        g.AddPoint_2D(x, y)
+        feat.SetGeometry(g)
+        layer.CreateFeature(feat)
+        counts[int(z)] = counts.get(int(z), 0) + 1
+    layer.CommitTransaction()
+    out = None
+    return {"path": out_path, "points": len(picks), "per_zone": counts}
+
+
+def read_labels(points_path):
+    """(x, y, is_plant) of every labelled point in a point file (field 'label', or 'class'); unlabelled are skipped."""
+    src = ogr.Open(points_path)
+    if src is None:
+        raise ValueError("Cannot open the point file.")
+    layer = src.GetLayer(0)
+    defn = layer.GetLayerDefn()
+    names = [defn.GetFieldDefn(i).GetName().lower() for i in range(defn.GetFieldCount())]
+    field = next((f for f in ("label", "class", "truth") if f in names), None)
+    if field is None:
+        raise ValueError("The point file needs a field 'label' with plant or soil.")
+    out = []
+    srs = layer.GetSpatialRef()
+    for feat in layer:
+        value = str(feat.GetField(defn.GetFieldDefn(names.index(field)).GetName()) or "").strip().lower()
+        g = feat.GetGeometryRef()
+        if g is None or not value:
+            continue
+        if value in PLANT_WORDS:
+            out.append((g.GetX(), g.GetY(), True))
+        elif value in SOIL_WORDS:
+            out.append((g.GetX(), g.GetY(), False))
+    return out, (srs.ExportToWkt() if srs is not None else "")
+
+
+def score_labels(points_path, path, thresholds, by_zone=False):
+    """4.15.0: how well the current sliders agree with hand labels. path: the zone preview (vote + 10 x zone) when
+    by_zone, else the vote; thresholds: [rest of image, zone 1, zone 2, ...] (or [threshold]). Returns overall and
+    per-zone agreement, and per zone the slider that agrees best with the labels."""
+    labels, wkt = read_labels(points_path)
+    ds = safe_gdal_open(path)
+    if ds is None:
+        raise ValueError("The result of this run is missing; run PPE again.")
+    ct = None
+    if wkt and ds.GetProjection():
+        a_srs, b_srs = osr.SpatialReference(), osr.SpatialReference()
+        a_srs.ImportFromWkt(wkt)
+        b_srs.ImportFromWkt(ds.GetProjection())
+        for x in (a_srs, b_srs):
+            x.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        if not a_srs.IsSame(b_srs):
+            ct = osr.CoordinateTransformation(a_srs, b_srs)
+    inv = gdal.InvGeoTransform(ds.GetGeoTransform())
+    band = ds.GetRasterBand(1)
+    rows = []
+    for x, y, plant in labels:
+        if ct is not None:
+            x, y = ct.TransformPoint(x, y)[:2]
+        px = int(math.floor(inv[0] + inv[1] * x + inv[2] * y))
+        py = int(math.floor(inv[3] + inv[4] * x + inv[5] * y))
+        if not (0 <= px < ds.RasterXSize and 0 <= py < ds.RasterYSize):
+            continue
+        val = float(band.ReadAsArray(px, py, 1, 1)[0, 0])
+        if val == NODATA or not np.isfinite(val) or val < 0:
+            continue
+        zone = int(math.floor(val / 10.0 + 1e-9)) if by_zone else 0
+        rows.append((zone, val - 10.0 * zone, plant))
+    if not rows:
+        raise ValueError("No labelled point falls on the image. Type plant or soil in the 'label' field first.")
+    thr = [float(t) for t in thresholds] or [0.5]
+
+    def agree(sub, t):
+        hit = [(v >= max(0.0, t - 0.05) - 1e-9) == p for _z, v, p in sub]
+        return 100.0 * sum(hit) / len(hit)
+
+    def stats(sub, t):
+        tp = sum(1 for _z, v, p in sub if p and v >= max(0.0, t - 0.05) - 1e-9)
+        fp = sum(1 for _z, v, p in sub if not p and v >= max(0.0, t - 0.05) - 1e-9)
+        fn = sum(1 for _z, v, p in sub if p and v < max(0.0, t - 0.05) - 1e-9)
+        return {
+            "points": len(sub),
+            "plant_points": sum(1 for r in sub if r[2]),
+            "agreement": agree(sub, t),
+            "plants_found": 100.0 * tp / (tp + fn) if tp + fn else None,
+            "plant_calls_right": 100.0 * tp / (tp + fp) if tp + fp else None,
+        }
+
+    per = []
+    hits = 0
+    for z in sorted({r[0] for r in rows}):
+        sub = [r for r in rows if r[0] == z]
+        t = thr[z] if z < len(thr) else thr[0]
+        st = stats(sub, t)
+        st["zone"], st["threshold"] = z, t
+        cand = np.round(np.arange(0.15, 0.951, 0.01), 2)
+        scores = [agree(sub, c) for c in cand]
+        top = max(scores)
+        good = [float(c) for c, sc in zip(cand, scores) if sc >= top - 1e-9]
+        st["best_threshold"] = min(good, key=lambda c: abs(c - t))  # the best one nearest to the slider now
+        st["best_agreement"] = top
+        per.append(st)
+        hits += st["agreement"] * len(sub) / 100.0
+    return {
+        "points": len(rows),
+        "agreement": 100.0 * hits / len(rows),
+        "zones": per,
+        "skipped": len(labels) - len(rows),
+    }
+
+
+RUN_DIR_RE = re.compile(r"^ppe_\d{8}_\d{6}$")  # the run folders PPE makes in the working cache
+KEEP_RUNS = 5
+
+
+def clean_old_runs(work_dir, keep=KEEP_RUNS, protect=()):
+    """4.15.0: each run leaves about 100 MB in the working cache. Remove the run folders PPE made there (ppe_ +
+    date and time, holding PPE's own files), except the newest `keep` and every folder in `protect` (the result on
+    screen, the one undo brings back, and any folder a map layer still reads). Finalized masks are written to the
+    output folder, never here. Files QGIS still holds open are skipped. Returns (folders removed, MB freed)."""
+    if not work_dir or not os.path.isdir(work_dir):
+        return 0, 0.0
+    guard = set()
+    for p in protect or ():
+        if p:
+            guard.add(os.path.normcase(os.path.abspath(p)))
+    runs = sorted(
+        (d for d in os.listdir(work_dir) if RUN_DIR_RE.match(d) and os.path.isdir(os.path.join(work_dir, d))),
+        reverse=True,
+    )
+    removed, freed = 0, 0
+    for name in runs[max(0, int(keep)):]:
+        path = os.path.join(work_dir, name)
+        if os.path.normcase(os.path.abspath(path)) in guard:
+            continue
+        files = os.listdir(path)
+        if files and not any(f.startswith(("vote_fraction", "ppe_")) for f in files):
+            continue  # not a PPE run folder after all: leave it alone
+        size = 0
+        for root, _dirs, names in os.walk(path):
+            for f in names:
+                try:
+                    size += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            removed += 1
+            freed += size
+    return removed, freed / 1e6
 
 
 def findings_histograms(findings_path, vote_path, levels=1200):
@@ -2235,6 +2746,23 @@ def plots_over_image(path, image_path, layer_name=None):
     return over, info["features"], note
 
 
+def _pixel_m(dataset):
+    """4.15.0: pixel size in metres for zone borders and rows. Also for images whose coordinate system has no name but
+    plain metre-sized numbers (Pix4D's engineering CRS); None for degrees or when unclear."""
+    area = _pixel_area_m2(dataset)
+    if area:
+        return math.sqrt(area)
+    gt = dataset.GetGeoTransform()
+    wkt = dataset.GetProjection()
+    if wkt:
+        srs = osr.SpatialReference()
+        srs.ImportFromWkt(wkt)
+        if srs.IsGeographic():
+            return None
+    size = abs(gt[1])
+    return size if 0.001 <= size <= 5.0 else None
+
+
 def _pixel_area_m2(dataset):
     """Area of one pixel in square metres, or None when the image is not in a projected (metric) CRS."""
     wkt = dataset.GetProjection()
@@ -2757,6 +3285,32 @@ class NativePPEEngine:
         return out
 
     def _sample_bands(self, n):
+        """The fitting sample. 4.15.0: kept in memory for the last image read (same files, same size, same time
+        stamp), so a rerun of the same image (Make zones, a changed option) does not read and unpack it again."""
+        try:
+            key = (
+                tuple(
+                    sorted(
+                        (name, os.path.abspath(p), b, os.path.getmtime(p), os.path.getsize(p))
+                        for name, (p, b) in self.sources.items()
+                    )
+                ),
+                self.width,
+                self.height,
+                int(n),
+            )
+        except (OSError, TypeError, ValueError):
+            key = None
+        cached = _SAMPLE_CACHE.get("key")
+        if key is not None and cached == key:
+            return {k: v.copy() for k, v in _SAMPLE_CACHE["values"].items()}
+        values = self._read_sample_bands(n)
+        if key is not None:
+            _SAMPLE_CACHE.clear()
+            _SAMPLE_CACHE.update(key=key, values={k: v.copy() for k, v in values.items()})
+        return values
+
+    def _read_sample_bands(self, n):
         ratio = self.width / max(1, self.height)
         bx = min(self.width, max(1, int(math.sqrt(n * ratio))))
         by = min(self.height, max(1, int(n / bx)))
@@ -2786,7 +3340,7 @@ class NativePPEEngine:
 
     def _create_output(self, path, dtype, nodata):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        opts = ["TILED=YES", "COMPRESS=DEFLATE", "BIGTIFF=IF_SAFER", "NUM_THREADS={}".format(self.thread_count)]
+        opts = FAST_TIFF
         out = gdal.GetDriverByName("GTiff").Create(path, self.width, self.height, 1, dtype, options=opts)
         out.SetGeoTransform(self.template.GetGeoTransform())
         out.SetProjection(self.template.GetProjection())
@@ -2821,13 +3375,60 @@ class NativePPEEngine:
         by_memory = int(budget // max(per_block, 1.0)) - 1  # one more block waits in the queue
         return max(1, min(self.thread_count, n_blocks, by_memory, 8))
 
-    def _display_writer(self, path, channel_names, sampled):
+    def _display_key(self, channel_names, stretches, zero_is_outside):
+        """What the display image is made from: the files (with size and time stamp), channels and stretch."""
+        try:
+            files = sorted(
+                (name, os.path.abspath(p), b, os.path.getmtime(p), os.path.getsize(p))
+                for name, (p, b) in self.sources.items()
+            )
+        except (OSError, TypeError, ValueError):
+            return None
+        return json.loads(
+            json.dumps(
+                {
+                    "files": files,
+                    "channels": list(channel_names),
+                    "stretches": [[round(float(lo), 9), round(float(hi), 9)] for lo, hi in stretches],
+                    "zero_is_outside": bool(zero_is_outside),
+                    "size": [self.width, self.height],
+                    "scale": float(getattr(self, "scale", 1.0)),
+                }
+            )
+        )
+
+    def _reuse_display(self, path, reuse_from, key):
+        """4.15.0: a rerun of the same image (Make zones, another option) takes the display image of the run before
+        (a hard link, or a copy) instead of writing it again: it depends on the image only."""
+        if not reuse_from or key is None:
+            return False
+        old = os.path.join(reuse_from, os.path.basename(path))
+        try:
+            with open(old + ".json", encoding="utf-8") as f:
+                if json.load(f) != key:
+                    return False
+            if not os.path.isfile(old) or os.path.abspath(old) == os.path.abspath(path):
+                return False
+            for suffix in ("", ".ovr"):
+                if os.path.isfile(old + suffix):
+                    try:
+                        os.link(old + suffix, path + suffix)
+                    except OSError:
+                        shutil.copyfile(old + suffix, path + suffix)
+            with open(path + ".json", "w", encoding="utf-8") as f:
+                json.dump(key, f)
+            return True
+        except (OSError, ValueError):
+            for suffix in ("", ".ovr", ".json"):
+                try:
+                    os.remove(path + suffix)
+                except OSError:
+                    pass
+            return False
+
+    def _display_writer(self, path, channel_names, sampled, reuse_from=None):
         """The display image of _write_rgb_display, written block by block during the vote pass,
         so the bands are read once for both instead of twice."""
-        opts = ["TILED=YES", "COMPRESS=DEFLATE", "BIGTIFF=IF_SAFER", "NUM_THREADS={}".format(self.thread_count)]
-        out = gdal.GetDriverByName("GTiff").Create(path, self.width, self.height, 3, gdal.GDT_Byte, options=opts)
-        out.SetGeoTransform(self.template.GetGeoTransform())
-        out.SetProjection(self.template.GetProjection())
         stretches = self._display_stretches(channel_names, sampled)
         # 0 is the display's "outside the image". A value of 0 inside a camera photo is real deep shadow:
         # unless zeros cover a border-sized share of the image, they are drawn black (1), not see-through.
@@ -2839,12 +3440,35 @@ class NativePPEEngine:
             )
         except Exception:
             _LOG.debug("PPE: ignored error", exc_info=True)
+        key = self._display_key(channel_names, stretches, zero_is_outside)
+        if self._reuse_display(path, reuse_from, key):
+            self.log_cb("Display image: taken from the run before (same image), not written again.")
+
+            class Reused:
+                reused = True
+
+                def convert(self, raw):
+                    return None
+
+                def write(self, planes, y):
+                    pass
+
+                def close(self):
+                    pass
+
+            return Reused()
+        opts = FAST_TIFF
+        out = gdal.GetDriverByName("GTiff").Create(path, self.width, self.height, 3, gdal.GDT_Byte, options=opts)
+        out.SetGeoTransform(self.template.GetGeoTransform())
+        out.SetProjection(self.template.GetProjection())
         for index in range(1, 4):
             band = out.GetRasterBand(index)
             band.SetNoDataValue(0)
             band.SetColorInterpretation((gdal.GCI_RedBand, gdal.GCI_GreenBand, gdal.GCI_BlueBand)[index - 1])
 
         class Writer:
+            reused = False
+
             def convert(self, raw):
                 planes = []
                 for name, (lo, hi) in zip(channel_names, stretches):
@@ -2862,12 +3486,18 @@ class NativePPEEngine:
                 nonlocal out
                 out.FlushCache()
                 out = None
+                if key is not None:
+                    try:
+                        with open(path + ".json", "w", encoding="utf-8") as f:
+                            json.dump(key, f)
+                    except OSError:
+                        _LOG.debug("PPE: ignored error", exc_info=True)
 
         return Writer()
 
     def _write_rgb_display(self, path, channel_names, sampled):
         """Write a reliable, full-resolution, display-ready RGB GeoTIFF."""
-        opts = ["TILED=YES", "COMPRESS=DEFLATE", "BIGTIFF=IF_SAFER", "NUM_THREADS={}".format(self.thread_count)]
+        opts = FAST_TIFF
         out = gdal.GetDriverByName("GTiff").Create(path, self.width, self.height, 3, gdal.GDT_Byte, options=opts)
         out.SetGeoTransform(self.template.GetGeoTransform())
         out.SetProjection(self.template.GetProjection())
@@ -2921,7 +3551,7 @@ class NativePPEEngine:
         gdal.GetDriverByName("GTiff").CreateCopy(
             new_path,
             safe_gdal_open(cfg["findings_path"]),
-            options=["TILED=YES", "COMPRESS=DEFLATE", "BIGTIFF=IF_SAFER"],
+            options=FAST_TIFF,
         )
         self.progress(10, "Looking for weeds between and inside the crop rows")
         weeds = mark_weeds(
@@ -3458,10 +4088,13 @@ class NativePPEEngine:
         pale_path = findings_path  # code 1 = plant parts (the 3.9/4.0 pale-plant layer)
         rejected_count = shadow_rejected_count = biofilm_rejected_count = colour_rejected_count = valid_count = 0
         block_rows = self._block_rows()
+        labels_path = os.path.join(run_dir, "ppe_confident_labels.tif")
+        labels_out = self._create_output(labels_path, gdal.GDT_Byte, 255) if cfg.get("confident_labels", True) else None
+        labels_n = np.zeros(3, np.int64)
 
         # Step 3: every layer x method result is one equal vote.
         columns = {name: _interp_columns(offsets[name], self.width, grid_w) for name in offsets}
-        display = self._display_writer(display_path, channels, display_sample)
+        display = self._display_writer(display_path, channels, display_sample, cfg.get("reuse_from"))
 
         halo_r = max(finding_fit["soil_radius_px"], finding_fit["canopy_radius_px"]) if finding_fit else 0
         halo_bands = bool(finding_fit) and "nir" in self.sources and "red" in self.sources
@@ -3611,6 +4244,10 @@ class NativePPEEngine:
                         )
                 valid_count += nvalid
                 out.GetRasterBand(1).WriteArray(result, 0, y)
+                if labels_out is not None:  # 4.15.0: written in the same pass (no second read of the vote)
+                    lab, lab_n = confident_block(result)
+                    labels_out.GetRasterBand(1).WriteArray(lab, 0, y)
+                    labels_n += lab_n
                 self.progress(
                     40 + int(45 * (y + h) / self.height),
                     "Combining {} full-resolution layer×method votes".format(n_masks),
@@ -3631,6 +4268,9 @@ class NativePPEEngine:
         if findings_out is not None:
             findings_out.FlushCache()
             findings_out = None
+        if labels_out is not None:
+            labels_out.FlushCache()
+            labels_out = None
         rejected_pct = 100.0 * rejected_count / max(1, valid_count) if guard else 0.0
         shadow_rejected_pct = 100.0 * shadow_rejected_count / max(1, valid_count) if shadow_guard else 0.0
         biofilm_rejected_pct = 100.0 * biofilm_rejected_count / max(1, valid_count) if algae_guard else 0.0
@@ -3723,7 +4363,7 @@ class NativePPEEngine:
                 self.log_cb("Weeds: not checked ({}).".format(error))
         labels = {}
         if cfg.get("confident_labels", True):
-            labels = write_confident_labels(vote_path, os.path.join(run_dir, "ppe_confident_labels.tif"))
+            labels = confident_summary(labels_path, labels_n)
             self.log_cb(
                 "Confident labels for model training (ppe_confident_labels.tif): plant {:.1f}%, soil {:.1f}%, not"
                 " labelled {:.1f}% (1 plant, 0 soil, 255 not labelled).".format(
@@ -4348,6 +4988,31 @@ class NativePPEEngine:
         added = 0
         added_by = np.zeros(max(FINDING_CODES) + 1, np.int64)
         removed = np.zeros(max(FINDING_CODES) + 1, np.int64)
+        # 4.15.0: smooth zone borders and row-aware zones (Review tab); both need zones and a metre-sized pixel
+        bare = [bool(b) for b in (cfg.get("zone_bare") or [])]
+        crop_lut = np.array([False] + [not (bare[k - 1] if k - 1 < len(bare) else False) for k in range(1, n)], bool)
+        pix_m = _pixel_m(ds) if zones is not None else None
+        try:
+            blend_m = float(cfg.get("zone_blend_m") or 0.0)
+        except (TypeError, ValueError):
+            blend_m = 0.0
+        blend_r = int(round(blend_m / 2.0 / pix_m)) if (pix_m and blend_m > 0 and n > 2) else 0
+        blend_grid = None
+        if zones is not None and blend_r and len({round(float(c), 6) for c, k in zip(cut, crop_lut) if k}) > 1:
+            # the blended thresholds on a grid of about 10 cm (a 1.5 m blend needs no finer), used at full resolution
+            f = max(1, int(round(0.10 / pix_m)))
+            gx, gy = max(1, self.width // f), max(1, self.height // f)
+            zc = zones.GetRasterBand(1).ReadAsArray(buf_xsize=gx, buf_ysize=gy).astype(np.intp)
+            zc = np.clip(np.where(zc == 255, 0, zc), 0, n - 1)
+            rc = max(1, int(round(blend_r * gx / float(self.width))))
+            blend_grid = blend_cuts(zc, cut, crop_lut, rc)
+            mixed_grid = np.abs(blend_grid - cut[zc]) > 1e-12
+            cols_g = np.minimum((np.arange(self.width) * gx) // self.width, gx - 1)
+        rows_model = None
+        if zones is not None and cfg.get("follow_rows") and cfg.get("rows_path") and os.path.isfile(cfg["rows_path"]):
+            with open(cfg["rows_path"], encoding="utf-8") as f:
+                rows_model = json.load(f)
+        row_lut = np.array([False] + [True] * (n - 1), bool)  # every zone; outside the zones nothing changes
         for y in range(0, self.height, 512):
             h = min(512, self.height - y)
             x = ds.GetRasterBand(1).ReadAsArray(0, y, self.width, h)
@@ -4358,7 +5023,15 @@ class NativePPEEngine:
                 else np.zeros(x.shape, np.intp)
             )
             z = np.clip(z, 0, n - 1)
-            plant = valid & (x >= cut[z])
+            cut_px = cut[z]
+            if blend_grid is not None:
+                rows_g = np.minimum((np.arange(y, y + h) * gy) // self.height, gy - 1)
+                near = mixed_grid[rows_g][:, cols_g] & crop_lut[z]  # near a border between crop zones
+                cut_px = np.where(near, blend_grid[rows_g][:, cols_g], cut_px)
+            if rows_model is not None:
+                bonus = row_bonus(rows_model, y, h, self.width, zones=z)
+                x = np.where(valid & row_lut[z], np.clip(x + bonus, 0.0, 1.0), x)
+            plant = valid & (x >= cut_px)
             if findings is not None:
                 f = findings.GetRasterBand(1).ReadAsArray(0, y, self.width, h)
                 if add:
@@ -4421,6 +5094,8 @@ class NativePPEEngine:
                 for k in range(1, n)
             ]
             result["rest_canopy_pct"] = 100 * count[0] / valid_count[0] if valid_count[0] else None
+            result["zone_blend_m"] = blend_m if blend_r else 0.0
+            result["follow_rows"] = rows_model is not None
         record = self.write_run_record(cfg, result, out_dir)
         if record:
             result["run_record"] = record
@@ -4483,8 +5158,32 @@ class NativePPEEngine:
             layer.CreateFeature(feature)
         gdal.RasterizeLayer(zones, [1], layer, options=["ATTRIBUTE=zone"])
         zones.FlushCache()
-        preview = self._create_output(preview_path, gdal.GDT_Float32, NODATA)
         n = len(areas) + 1
+        bare_lut = np.array([False] + [bool(a.get("bare")) for a in areas], bool)
+        rows_model, rows_path = None, ""
+        pix_m = _pixel_m(vote)
+        if cfg.get("follow_rows") and pix_m:
+            self.progress(8, "Finding the crop rows")
+            # every zone, bare ground too (pale plots can fall in it): where no rows show (roads, alleys, closed
+            # canopy) the change fades to nothing by itself
+            row_lut = np.array([False] + [True] * (n - 1), bool)
+            rows_model = self._fit_rows_on(vote, zones, row_lut, pix_m)
+            if rows_model:
+                rows_model["crop_lut"] = row_lut.tolist()
+                rows_path = os.path.join(out_dir, "ppe_rows.json")
+                rows_model["profiles_path"] = os.path.join(out_dir, "ppe_row_profiles.npy")
+                np.save(rows_model["profiles_path"], rows_model["_profiles"])
+                with open(rows_path, "w", encoding="utf-8") as f:
+                    json.dump({k: v for k, v in rows_model.items() if not k.startswith("_")}, f)
+                self.log_cb(
+                    "Crop rows: {:.0f} cm apart at {:.1f}°, clear in {:.0f} % of the crop zones; faint pixels on the"
+                    " rows count a little more, pixels between rows a little less.".format(
+                        100 * rows_model["spacing_m"], rows_model["angle_deg"] % 180, 100 * rows_model["rows_share"]
+                    )
+                )
+            else:
+                self.log_cb("Crop rows: no clear rows found, so the zones work as before.")
+        preview = self._create_output(preview_path, gdal.GDT_Float32, NODATA)
         levels = 1200  # votes are multiples of 1/24 (1/30 with half-mixture)
         hist = np.zeros((n, levels + 1), np.int64)
         pale_ds = (
@@ -4498,6 +5197,11 @@ class NativePPEEngine:
             z = zones.GetRasterBand(1).ReadAsArray(0, y, self.width, h).astype(np.intp)
             valid = (v != NODATA) & np.isfinite(v) & (v >= 0) & (v <= 1)
             z = np.where(z == 255, 0, z)
+            z = np.clip(z, 0, n - 1)
+            if rows_model:
+                v = np.where(
+                    valid & (z > 0), np.clip(v + row_bonus(rows_model, y, h, self.width, zones=z), 0.0, 1.0), v
+                ).astype(np.float32)
             preview.GetRasterBand(1).WriteArray(np.where(valid, v + 10.0 * z, NODATA).astype(np.float32), 0, y)
             q = np.rint(v[valid] * levels).astype(np.intp)
             hist += np.bincount(z[valid] * (levels + 1) + q, minlength=n * (levels + 1)).reshape(n, levels + 1)
@@ -4519,7 +5223,18 @@ class NativePPEEngine:
             curves.append([(float(t), (100.0 * a / total if total else None)) for t, a in zip(thresholds, above)])
         names = [a.get("name") or "crop {}".format(i + 1) for i, a in enumerate(areas)]
         self.progress(100, "Crop areas ready")
+        try:
+            reference = float(cfg.get("threshold", 0.5))
+        except (TypeError, ValueError):
+            reference = 0.5
         return {
+            "zone_suggested": [None] + zone_suggestions(curves[1:], reference),
+            "row_fit": (
+                {k: rows_model[k] for k in ("spacing_m", "angle_deg", "rows_share")} if rows_model else None
+            ),
+            "rows_path": rows_path,
+            "zone_bare": bare_lut.tolist(),
+            "pixel_m": pix_m,
             "zone_path": zone_path,
             "preview_path": preview_path,
             "zone_names": names,
@@ -4531,6 +5246,22 @@ class NativePPEEngine:
                 else None
             ),
         }
+
+    def _fit_rows_on(self, vote, zones, crop_lut, pix_m):
+        """fit_rows on the vote read at about 6 cm (averaged), within the crop zones."""
+        f = max(1, int(round(0.06 / pix_m)))
+        bx, by = max(1, self.width // f), max(1, self.height // f)
+        v = vote.GetRasterBand(1).ReadAsArray(
+            buf_xsize=bx, buf_ysize=by, resample_alg=gdal.GRIORA_Average
+        ).astype(np.float64)
+        v[(v == NODATA) | ~np.isfinite(v) | (v < 0) | (v > 1)] = np.nan
+        z = zones.GetRasterBand(1).ReadAsArray(buf_xsize=bx, buf_ysize=by).astype(np.intp)
+        z = np.clip(np.where(z == 255, 0, z), 0, crop_lut.size - 1)
+        model = fit_rows(v, crop_lut[z], pix_m * self.width / float(bx))
+        if model:
+            model["_profiles"] = row_profiles(model, np.where(crop_lut[z], v, np.nan))
+            model["fx"], model["fy"] = self.width / float(bx), self.height / float(by)  # full pixels per model pixel
+        return model
 
     def write_run_record(self, cfg, result, out_dir):
         """Save what was run and chosen as ppe_run_record.json (the start of a data catalogue)."""

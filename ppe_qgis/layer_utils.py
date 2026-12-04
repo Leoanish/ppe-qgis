@@ -115,6 +115,7 @@ def canopy_at(points, threshold):
 # Where PPE's layers go in the Layers panel. The results are layers of their own at the top level;
 # only the working layers sit in the "Plant Pixel Extractor" group. From top to bottom:
 TOP_ORDER = (
+    "check_points",
     "labels",
     "label_buffers",
     "label_area",
@@ -1218,3 +1219,52 @@ def reload_findings_layers():
                 layer.triggerRepaint()
             except (AttributeError, RuntimeError):
                 pass
+
+
+def show_check_points(path, name="PPE · Points to label"):
+    """4.15.0: the points to label by hand, editable at once: white until labelled, then green (plant) or orange
+    (soil), with their number. Replaces earlier check points."""
+    from qgis.core import (
+        QgsCategorizedSymbolRenderer,
+        QgsMarkerSymbol,
+        QgsPalLayerSettings,
+        QgsRendererCategory,
+        QgsUnitTypes,
+        QgsVectorLayer,
+        QgsVectorLayerSimpleLabeling,
+    )
+
+    remove_role("check_points")
+    layer = QgsVectorLayer(path + "|layername=ppe_check_points", name, "ogr")
+    if not layer.isValid():
+        return None
+
+    def dot(fill):
+        sym = QgsMarkerSymbol.createSimple(
+            {"name": "circle", "color": fill, "outline_color": "0,0,0", "outline_width": "0.5", "size": "3.2"}
+        )
+        sym.setSizeUnit(QgsUnitTypes.RenderUnit.RenderMillimeters)
+        return sym
+
+    expr = (
+        "CASE WHEN lower(trim(\"label\")) IN ('plant','p','1','yes','y','crop','weed') THEN 'plant' "
+        "WHEN lower(trim(\"label\")) IN ('soil','s','0','no','n','ground','bare') THEN 'soil' ELSE 'todo' END"
+    )
+    layer.setRenderer(
+        QgsCategorizedSymbolRenderer(
+            expr,
+            [
+                QgsRendererCategory("todo", dot("255,255,255"), "Not labelled yet"),
+                QgsRendererCategory("plant", dot("0,220,0"), "Plant"),
+                QgsRendererCategory("soil", dot("255,150,0"), "Soil"),
+            ],
+        )
+    )
+    settings = QgsPalLayerSettings()
+    settings.fieldName = "point"
+    settings.placement = Qgis.LabelPlacement.OverPoint
+    settings.yOffset = -3.0
+    layer.setLabeling(QgsVectorLayerSimpleLabeling(settings))
+    layer.setLabelsEnabled(True)
+    place_layer(layer, "check_points")
+    return layer

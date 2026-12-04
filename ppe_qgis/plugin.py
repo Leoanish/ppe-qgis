@@ -1,6 +1,8 @@
 """Main QGIS plugin controller."""
 
+import logging
 import os
+import threading
 
 from contextlib import contextmanager
 
@@ -29,7 +31,9 @@ from .layer_utils import (
 )
 from .errors import friendly
 from .process_runner import describe_error, PPEPreviewRunner, PPEProcessRunner
-from .native_engine import load_batch_result
+from .native_engine import clean_old_runs, load_batch_result
+
+_LOG = logging.getLogger(__name__)
 
 
 class PPEPlugin:
@@ -234,6 +238,10 @@ class PPEPlugin:
     def _start_generate(self, config):
         self.current_action = "run"
         config = dict(config, weeds="background")  # weeds are found after the run (see _start_weeds)
+        previous = (self.dock.result or {}).get("run_dir") if self.dock is not None else None
+        if previous and "reuse_from" not in config:
+            config["reuse_from"] = previous  # 4.15.0: the engine reuses its display image if it is the same image
+        self._clean_cache(config.get("work_dir"))
         self._clear_ppe_layers(
             keep=("rgb", "plots", "crops")
         )  # image, plot and crop outlines stay on the map while PPE works
@@ -241,6 +249,38 @@ class PPEPlugin:
         self.dock.log_view.clear()
         self.dock.set_running(True, "run")
         self._start_process(config)
+
+    def _clean_cache(self, work_dir):
+        """4.15.0: remove old run folders from the working cache in the background (keeps the last few, the result
+        on screen, the one undo brings back and any folder a map layer still reads)."""
+        if not work_dir:
+            return
+        protect = set()
+        result = (self.dock.result or {}) if self.dock is not None else {}
+        undo = getattr(self.dock, "_one_threshold_result", None) or {}
+        for r in (result, undo):
+            if r.get("run_dir"):
+                protect.add(r["run_dir"])
+        root = os.path.normcase(os.path.abspath(work_dir))
+        for layer in QgsProject.instance().mapLayers().values():
+            try:
+                path = os.path.normcase(os.path.abspath(layer.source().split("|")[0]))
+            except (RuntimeError, ValueError, TypeError):
+                _LOG.debug("PPE: a layer without a file path", exc_info=True)
+                path = ""
+            if path and path.startswith(root + os.sep):
+                rel = os.path.relpath(path, root).split(os.sep)[0]
+                protect.add(os.path.join(work_dir, rel))
+
+        def work():
+            try:
+                removed, freed = clean_old_runs(work_dir, protect=protect)
+                if removed:
+                    _LOG.info("PPE: removed %d old runs from the cache (%.0f MB)", removed, freed)
+            except Exception:
+                _LOG.debug("PPE: cache clean-up failed", exc_info=True)
+
+        threading.Thread(target=work, name="ppe-cache-clean", daemon=True).start()
 
     def _start_zones(self, config):
         """Prepare the crop areas in the background (crop raster, preview raster, per-crop curves)."""
