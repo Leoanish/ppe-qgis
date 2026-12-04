@@ -460,3 +460,23 @@ class TestV4141(unittest.TestCase):
         self.assertIsNotNone(labels)
         self.assertEqual(labels.shape, gli.shape)
         self.assertGreaterEqual(count, 30)
+
+
+class TestV4142(unittest.TestCase):
+    def test_zone_colors(self):
+        from ppe_qgis.crop_tools import zone_colors
+
+        cols = zone_colors([False, False, False, False, True])
+        self.assertEqual(len(cols), 5)
+        self.assertEqual((cols[4].red(), cols[4].green(), cols[4].blue()), (150, 150, 150))  # bare ground grey
+        names = {c.name() for c in cols[:4]}
+        self.assertEqual(len(names), 4)  # every zone its own colour
+        self.assertEqual(len(zone_colors([False] * 12)), 12)
+
+    def test_plot_finder_off_by_default(self):
+        import inspect
+
+        from ppe_qgis import native_engine
+
+        src = inspect.getsource(native_engine.NativePPEEngine.run)
+        self.assertIn('cfg.get("find_plots", "off")', src)

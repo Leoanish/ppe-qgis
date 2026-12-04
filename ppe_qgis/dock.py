@@ -54,8 +54,8 @@ from .curve_widget import ThresholdCurveDialog
 from .band_dialog import BandFilesDialog
 from .plant_parts import likely_parts
 from .native_engine import finding_shares
-from .crop_tools import PolygonDrawTool, show_crop_areas, to_crs
-from .layer_utils import FINDING_COLOURS, canopy_at, load_plot_layer, plot_layer, remove_role, set_plot_labels
+from .crop_tools import PolygonDrawTool, show_crop_areas, to_crs, zone_colors
+from .layer_utils import FINDING_COLOURS, ROLE_KEY, canopy_at, load_plot_layer, plot_layer, remove_role, set_plot_labels
 from .native_engine import (
     BAND_LABELS,
     PLOT_FILE_FILTER,
@@ -1226,6 +1226,7 @@ class PPEDockWidget(QDockWidget):
             row = self._add_crop_row(name)
             row["geometry"] = geometry
             row["zone"] = True
+            row["bare"] = bool(z.get("bare"))
             row["status"].setText("✓ zone")
         self.add_crop_button.setEnabled(True)
         self.crops_note.setText(
@@ -4943,11 +4944,13 @@ class PPEDockWidget(QDockWidget):
         box.addWidget(title)
         hint = QLabel(
             "Try this if part of the field is masked badly, e.g. pale plots next to green ones. "
-            "PPE finds the plots itself from the bare alleys between them (or uses your plot file) and fits each "
-            "plot on its own. "
-            "Plots that look alike are grouped into zones, and each zone gets its own slider under Crops in this "
-            "image. "
-            "No plot layout (e.g. no alleys)? PPE groups areas that look alike instead; bare roads stay soil. "
+            "PPE splits the field into zones of areas that look alike, from palest to greenest; bare ground "
+            "(roads, alleys, edges) is a zone of its own. "
+            "Inside a zone everything works as before, but the zone is fitted on its own and gets its own slider "
+            "under Crops in this image. "
+            "With plots (an image cut into plots, or a plot file), each plot is fitted on its own and plots that "
+            "look alike form a zone. "
+            "Show zones on the map colours each zone, so you can see which slider moves which part. "
             "More zones give finer control; it takes one more run (about 10 s on a large field). "
             "Untick Use zones to undo at once: the earlier result comes back with no rerun."
         )
@@ -4974,6 +4977,14 @@ class PPEDockWidget(QDockWidget):
         self.zone_undo_button.setToolTip("Undo the zones: the result from before them comes back at once")
         self.zone_undo_button.setVisible(False)
         box.addWidget(self.zone_undo_button)
+        self.zone_show_check = QCheckBox("Show zones on the map")
+        self.zone_show_check.setChecked(True)
+        self.zone_show_check.setToolTip(
+            "Colour each zone on the map: yellow = palest, then green, teal, blue = greenest; grey = bare ground"
+        )
+        self.zone_show_check.setVisible(False)
+        self.zone_show_check.toggled.connect(self._show_zone_layer)
+        box.addWidget(self.zone_show_check)
         self.zonal_status = QLabel("")
         self.zonal_status.setWordWrap(True)
         self.zonal_status.setObjectName("ppeHint")
@@ -5000,6 +5011,7 @@ class PPEDockWidget(QDockWidget):
         # 4.14.1: undo is always one visible click while zones are on the map
         self.zone_undo_button.setVisible(bool(have))
         self.zone_undo_button.setEnabled(bool(have) and ready)
+        self.zone_show_check.setVisible(bool(have))
         self.zonal_check.setEnabled(ready)
 
     def _zonal_toggled(self, on):
@@ -5252,16 +5264,31 @@ class PPEDockWidget(QDockWidget):
         crs = getattr(self, "_crop_crs", None)
         if crs is None:
             return
+        zones = bool(self.crop_rows) and all(row.get("zone") for row in self.crop_rows)
         try:
-            show_crop_areas(
+            layer = show_crop_areas(
                 [
                     (row["name"].text().strip() or "crop {}".format(i + 1), row["geometry"])
                     for i, row in enumerate(self.crop_rows)
                 ],
                 crs,
+                colors=zone_colors([bool(row.get("bare")) for row in self.crop_rows]) if zones else None,
             )
+            if zones and layer is not None:
+                self._show_zone_layer(self.zone_show_check.isChecked())
         except Exception as err:
             self.append_log("Could not show the crop areas: {}".format(err))
+
+    def _show_zone_layer(self, on):
+        """4.14.2: the coloured zones on the map, on or off (the sliders keep working either way)."""
+        from qgis.core import QgsProject
+
+        project = QgsProject.instance()
+        for layer in project.mapLayers().values():
+            if layer.customProperty(ROLE_KEY, "") == "crops":
+                node = project.layerTreeRoot().findLayer(layer.id())
+                if node is not None:
+                    node.setItemVisibilityChecked(bool(on))
 
     def _request_zones(self):
         rows = self._drawn_rows()
@@ -5722,11 +5749,11 @@ class PPEDockWidget(QDockWidget):
                 "plot grid": "PPE found {} plots from the alleys".format(result.get("plots_fitted", 0)),
                 "plot file": "{} plots from your plot file".format(result.get("plots_fitted", 0)),
                 "plots": "{} plots (image cut into plots)".format(result.get("plots_fitted", 0)),
-                "zones": "no plot layout found, so areas that look alike",
             }.get(source, "")
+            bare = any(z.get("bare") for z in zones)
             self.zonal_status.setText(
-                "✓ {}{} zones, palest to greenest. Each has its own slider under Crops in this image.".format(
-                    found + " → " if found else "", len(zones)
+                "✓ {}{} zones, palest to greenest{}. Each has its own slider under Crops in this image.".format(
+                    found + " → " if found else "", len(zones), " (last one: bare ground)" if bare else ""
                 )
                 if zones
                 else ("No zones: the field looks the same everywhere." if self.zonal_check.isChecked() else "")

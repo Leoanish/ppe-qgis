@@ -3063,10 +3063,10 @@ class NativePPEEngine:
             pix_m = abs(gt0[1]) * self.width / float(max(1, valid_2d.shape[1]))
             with np.errstate(all="ignore"):
                 gli_2d = np.asarray(compute_vi("gli", sample_2d), dtype=np.float32)
-            # 4.14.1: first look for plots (straight alleys of bare soil between them); plots found are
-            # fitted one by one and grouped into zones, as with a plot file
+            # Experimental, off unless cfg find_plots = on (4.14.2: Anish preferred the area zones): look for
+            # plots first (straight alleys of bare soil between them) and fit them one by one
             zl = None
-            if str(cfg.get("find_plots", "on")).lower() not in ("off", "false", "no", "0"):
+            if str(cfg.get("find_plots", "off")).lower() in ("on", "true", "yes", "1"):
                 gl, gk = detect_plot_grid(gli_2d, rgb_brightness(sample_2d), valid_2d, pix_m)
                 if gl is not None:
                     plot_labels, plot_count, area_kind = gl, gk, "plot grid"
@@ -3116,9 +3116,9 @@ class NativePPEEngine:
                     self.log_cb("Darker-than-ground layer not used: greenness finds plants in every plot.")
                 else:
                     self.log_cb(
-                        "Darker-than-ground layer used in the {} of {} plots where greenness finds no plants (pale"
-                        " or thin plants on bright ground); the other plots keep the greenness votes.".format(
-                            int(pale_lut.sum()), plot_count
+                        "Darker-than-ground layer used in the {} of {} {} where greenness finds no plants (pale"
+                        " or thin plants on bright ground); the others keep the greenness votes.".format(
+                            int(pale_lut.sum()), plot_count, "zones" if area_kind == "zones" else "plots"
                         )
                     )
         if use_ldark:
@@ -3215,7 +3215,13 @@ class NativePPEEngine:
         adaptive = str(cfg.get("adaptation_mode", "adaptive")).lower().strip() not in ("global", "off", "none", "false")
         self.log_cb(
             (
-                "Thresholds: fitted to the whole field, then shifted plot by plot ({} plots).".format(plot_count)
+                "Thresholds: fitted to the whole field, then shifted {} ({} {}).".format(
+                    *(
+                        ("zone by zone", plot_count, "zones")
+                        if area_kind == "zones"
+                        else ("plot by plot", plot_count, "plots")
+                    )
+                )
                 if plot_labels is not None
                 else "Thresholds: fitted to the whole field, then shifted locally on a {} x {} grid.".format(
                     grid_w, grid_h
@@ -3230,20 +3236,24 @@ class NativePPEEngine:
         if area_kind == "zones":
             n_crop = plot_count - (1 if bare_zone else 0)
             names = _zone_names(n_crop, "area")
+            if bare_zone:  # 4.14.2: bare ground is a zone too (own slider, own colour): no place is left zoneless
+                names = tuple(names) + ("zone {}: bare ground (roads, alleys, edges)".format(n_crop + 1),)
             wkts = zone_outlines(
                 np.arange(plot_count + 1),
                 plot_labels,
-                n_crop,
+                plot_count,
                 self.template.GetGeoTransform(),
                 self.width,
                 self.height,
                 self.template.GetProjection(),
             )
-            for z in range(n_crop):
-                zones_out.append({"name": names[z], "wkt": wkts[z], "plots": 0})
+            for z in range(plot_count):
+                zones_out.append(
+                    {"name": names[z], "wkt": wkts[z], "plots": 0, "bare": bool(bare_zone and z == n_crop)}
+                )
             self.log_cb(
-                "Zones: {}{}; each zone gets its own threshold slider on the Review tab.".format(
-                    ", ".join(z["name"] for z in zones_out), " and bare ground (left as soil)" if bare_zone else ""
+                "Zones: {}; each zone gets its own threshold slider on the Review tab.".format(
+                    ", ".join(z["name"] for z in zones_out)
                 )
             )
         elif plot_labels is not None and zone_n >= 2 and plot_count >= 2:

@@ -28,6 +28,7 @@ except ImportError:  # pragma: no cover
 from .layer_utils import ROLE_KEY, place_layer, remove_role
 
 CROP_LAYER_NAME = "PPE · Crop areas"
+ZONE_LAYER_NAME = "PPE · Zones"
 
 
 class PolygonDrawTool(QgsMapTool):
@@ -122,8 +123,51 @@ def to_crs(geometry, source_crs, target_wkt):
     return copy, target
 
 
-def show_crop_areas(areas, crs):
-    """Show the drawn outlines as 'PPE · Crop areas' (cyan outlines labelled with the crop).
+# palest -> greenest: yellow, green, teal, blue, purple (viridis), so neighbouring zones differ clearly even
+# over green crop; bare ground grey
+ZONE_RAMP = ((253, 231, 37), (94, 201, 98), (33, 145, 140), (59, 82, 139), (68, 1, 84))
+ZONE_BARE = (150, 150, 150)
+
+
+def zone_colors(bare_flags):
+    """4.14.2: one colour per zone, palest (yellow) to greenest (blue); bare ground grey.
+    bare_flags: one bool per zone, in zone order."""
+    crop = [i for i, bare in enumerate(bare_flags) if not bare]
+    out = []
+    for i, bare in enumerate(bare_flags):
+        if bare:
+            out.append(QColor(*ZONE_BARE))
+            continue
+        t = crop.index(i) / float(max(1, len(crop) - 1)) * 0.82  # stop before the darkest purple
+        x = t * (len(ZONE_RAMP) - 1)
+        j = min(int(x), len(ZONE_RAMP) - 2)
+        f = x - j
+        out.append(QColor(*[int(round(a + (b - a) * f)) for a, b in zip(ZONE_RAMP[j], ZONE_RAMP[j + 1])]))
+    return out
+
+
+def _zone_renderer(names, colors):
+    """Each zone filled in its own colour (see-through, so the image shows) with a solid outline."""
+    from qgis.core import QgsCategorizedSymbolRenderer, QgsFillSymbol, QgsRendererCategory
+
+    categories = []
+    for name, color in zip(names, colors):
+        symbol = QgsFillSymbol.createSimple(
+            {
+                "color": "{},{},{},105".format(color.red(), color.green(), color.blue()),
+                "outline_color": "{},{},{},255".format(color.red(), color.green(), color.blue()),
+                "outline_width": "0.6",
+                "outline_width_unit": "MM",
+                "joinstyle": "round",
+            }
+        )
+        categories.append(QgsRendererCategory(name, symbol, name))
+    return QgsCategorizedSymbolRenderer("crop", categories)
+
+
+def show_crop_areas(areas, crs, colors=None):
+    """Show the drawn outlines as 'PPE · Crop areas' (red outlines labelled with the crop), or, with colors
+    (4.14.2, zones), as 'PPE · Zones': each zone filled in its own colour.
     areas: list of (crop name, QgsGeometry in `crs`). Returns the layer, or None when there is nothing."""
     remove_role("crops")
     drawn = [(name, geometry) for name, geometry in areas if geometry is not None and not geometry.isEmpty()]
@@ -131,7 +175,7 @@ def show_crop_areas(areas, crs):
         return None
     layer = QgsVectorLayer(
         "MultiPolygon?crs={}".format(crs.authid() or "EPSG:4326") if crs.authid() else "MultiPolygon",
-        CROP_LAYER_NAME,
+        ZONE_LAYER_NAME if colors else CROP_LAYER_NAME,
         "memory",
     )
     if not crs.authid():
@@ -151,12 +195,15 @@ def show_crop_areas(areas, crs):
     layer.setCustomProperty(ROLE_KEY, "crops")
     from .layer_utils import area_symbol
 
-    layer.setRenderer(QgsSingleSymbolRenderer(area_symbol()))
+    if colors and len(colors) == len(drawn):
+        layer.setRenderer(_zone_renderer([name for name, _g in drawn], colors))
+    else:
+        layer.setRenderer(QgsSingleSymbolRenderer(area_symbol()))
     settings = QgsPalLayerSettings()
     settings.fieldName = "crop"
     text = QgsTextFormat()
     text.setSize(11)
-    text.setColor(QColor(150, 10, 10))
+    text.setColor(QColor(20, 20, 20) if colors else QColor(150, 10, 10))
     buffer = QgsTextBufferSettings()
     buffer.setEnabled(True)
     buffer.setSize(1.2)
