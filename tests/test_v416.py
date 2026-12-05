@@ -37,7 +37,7 @@ class ReviewTab(unittest.TestCase):
         while w is not None and not isinstance(w, QScrollArea):
             w = w.parentWidget()
         self.assertIsNone(w)  # no scroll area above it: always in view
-        self.assertLess(d.widget().minimumSizeHint().width(), 330)
+        self.assertLess(d.widget().minimumSizeHint().width(), 360)  # same limit as the 4.12.2 test (fonts differ)
 
     def test_check_card_is_folded_and_opens(self):
         d = self.d
