@@ -1030,6 +1030,7 @@ class PPEDockWidget(QDockWidget):
         self.threshold_slider.setSingleStep(1)
         self.threshold_slider.setValue(50)
         self.threshold_slider.setEnabled(False)
+        self._keyboard_slider(self.threshold_slider)
         layout.addWidget(self.threshold_slider)
         range_row = QHBoxLayout()
         for text in ("0.15 · more plant", "less plant · 0.95"):
@@ -1090,15 +1091,29 @@ class PPEDockWidget(QDockWidget):
         layout = outer
         layout.addWidget(self._check_box())
 
-        self.apply_button = QPushButton("Finalize mask")
-        self.apply_button.setProperty("primary", True)
-        self.apply_button.setEnabled(False)
-        layout.addWidget(self.apply_button)
-
         self.applied_status = QLabel("Run PPE first; the mask can then be reviewed here.")
         layout.addWidget(self._note(self.applied_status))
         layout.addStretch()
-        return self._scroll_tab(page)
+        # 4.16.0: Finalize is pinned below the scrolling page, so it is always in view
+        self.apply_button = QPushButton("Finalize mask")
+        self.apply_button.setProperty("primary", True)
+        self.apply_button.setEnabled(False)
+        holder = QWidget()
+        holder.setObjectName("ppePage")
+        column = QVBoxLayout(holder)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        scroll = self._scroll_tab(page)
+        holder.setMinimumWidth(scroll.minimumWidth())  # the same narrowest width as the other tabs
+        scroll.setMinimumWidth(0)
+        column.addWidget(scroll, 1)
+        footer = QFrame()
+        footer.setObjectName("ppeFooter")
+        foot = QVBoxLayout(footer)
+        foot.setContentsMargins(12, 8, 12, 8)
+        foot.addWidget(self.apply_button)
+        column.addWidget(footer)
+        return holder
 
     def _export_tab(self):
         page, layout = self._page()
@@ -1291,13 +1306,22 @@ class PPEDockWidget(QDockWidget):
             row["bare"] = bool(z.get("bare"))
             row["status"].setText("✓ zone")
             row["fresh"] = True  # its slider moves to PPE's suggestion for it once the zone is ready
+        # 4.16.0: zones come from PPE, so no Redraw or remove; a swatch in the zone's map colour instead
+        zone_rows = [row for row in self.crop_rows if row.get("zone")]
+        for row, color in zip(zone_rows, zone_colors([bool(row.get("bare")) for row in zone_rows])):
+            row["draw"].setVisible(False)
+            row["remove"].setVisible(False)
+            row["status"].setVisible(False)
+            row["swatch"].setStyleSheet("background: {};".format(color.name()))
+            row["swatch"].setToolTip("This zone's colour on the map")
+            row["swatch"].setVisible(True)
         self.add_crop_button.setEnabled(True)
         self._place_crop_card()
         if hasattr(self, "review_bar"):
             self.review_bar.setCurrentIndex(1)
         self.crops_note.setText(
-            "PPE found {} zones that look different (plots or areas grouped by how green they are), bare ground"
-            " included. Each has its own slider below; rename them, redraw them or add your own.".format(len(zones))
+            "One slider per zone; the colour square matches the zone on the map. PPE groups plots or areas by how"
+            " green they are; bare ground is a zone of its own."
         )
         if self._drawn_rows():
             self._show_crop_layer()
@@ -5403,9 +5427,30 @@ class PPEDockWidget(QDockWidget):
         box = QVBoxLayout(frame)
         box.setContentsMargins(14, 12, 14, 12)
         box.setSpacing(6)
-        title = QLabel("Check with your own labels")
-        title.setObjectName("cardTitle")
-        box.addWidget(title)
+        # 4.16.0: folded by default; the header opens it
+        self.check_toggle = QToolButton()
+        self.check_toggle.setObjectName("cardToggle")
+        self.check_toggle.setText("Check with your own labels")
+        self.check_toggle.setCheckable(True)
+        self.check_toggle.setChecked(False)
+        self.check_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.check_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.check_toggle.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.check_toggle.setMinimumWidth(120)  # the title may be cut in a very narrow panel, never the panel widened
+        box.addWidget(self.check_toggle)
+        self.check_body = QWidget()
+        body = QVBoxLayout(self.check_body)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(6)
+        box.addWidget(self.check_body)
+        self.check_body.setVisible(False)
+
+        def _open(opened):
+            self.check_toggle.setArrowType(Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow)
+            self.check_body.setVisible(opened)
+
+        self.check_toggle.toggled.connect(_open)
+        box = body
         hint = QLabel(
             "Judge the mask with numbers instead of by eye. "
             "Make points: PPE scatters {} points evenly over the zones (or the image) and shows them on the map. "
@@ -5494,6 +5539,7 @@ class PPEDockWidget(QDockWidget):
             )
         )
         self.check_status.setVisible(True)
+        self.check_toggle.setChecked(True)
         self.check_apply_button.setVisible(False)
 
     def _show_check_layer(self, path):
@@ -5528,6 +5574,7 @@ class PPEDockWidget(QDockWidget):
         except Exception as err:
             self.check_status.setText(html_escape(str(err)))
             self.check_status.setVisible(True)
+            self.check_toggle.setChecked(True)
             return
         self._label_score = r
         names = self.zone_names() if by_zone else []
@@ -5555,6 +5602,7 @@ class PPEDockWidget(QDockWidget):
             )
         )
         self.check_status.setVisible(True)
+        self.check_toggle.setChecked(True)
         self.check_apply_button.setVisible(
             any(z["best_agreement"] > z["agreement"] + 1e-9 for z in r["zones"]) and not self._locked()
         )
@@ -5637,6 +5685,7 @@ class PPEDockWidget(QDockWidget):
         slider.setRange(15, 95)
         slider.setValue(self.threshold_slider.value())
         slider.setEnabled(False)
+        self._keyboard_slider(slider)
         value = QLabel("{:.2f}".format(slider.value() / 100.0))
         canopy = QLabel("—")
         canopy.setObjectName("ppeHint")
@@ -5648,8 +5697,14 @@ class PPEDockWidget(QDockWidget):
         suggest = QToolButton()
         suggest.setText("↺")
         suggest.setVisible(False)
+        # 4.16.0: a zone shows its map colour here instead of Draw area
+        swatch = QLabel("")
+        swatch.setObjectName("zoneSwatch")
+        swatch.setFixedSize(18, 18)
+        swatch.setVisible(False)
         grid.addWidget(edit, 0, 0)
         grid.addWidget(draw, 0, 1)
+        grid.addWidget(swatch, 0, 1, Qt.AlignmentFlag.AlignCenter)
         grid.addWidget(status, 0, 2)
         grid.addWidget(remove, 0, 3)
         grid.addWidget(slider, 1, 0, 1, 2)
@@ -5669,6 +5724,7 @@ class PPEDockWidget(QDockWidget):
             "canopy": canopy,
             "summary": summary,
             "suggest": suggest,
+            "swatch": swatch,
             "suggested": None,
             "geometry": None,
         }
@@ -5682,6 +5738,15 @@ class PPEDockWidget(QDockWidget):
         self.same_threshold.setVisible(len(self.crop_rows) > 1)
         edit.setFocus()
         return row
+
+    @staticmethod
+    def _keyboard_slider(slider):
+        """4.16.0: click a slider, then fine-tune it from the keyboard (also on macOS, where sliders
+        otherwise take no focus from a click)."""
+        slider.setSingleStep(1)
+        slider.setPageStep(5)
+        slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        slider.setToolTip("Click it, then ← → nudge by 0.01 and Page Up / Page Down by 0.05.")
 
     def _crop_slider_moved(self, row, value):
         row["value"].setText("{:.2f}".format(value / 100.0))
@@ -6335,7 +6400,7 @@ class PPEDockWidget(QDockWidget):
             }.get(source, "")
             bare = any(z.get("bare") for z in zones)
             self.zonal_status.setText(
-                "✓ {}{} zones, palest to greenest{}. Each has its own slider below.".format(
+                "✓ {}{} zones, palest to greenest{}.".format(
                     found + " → " if found else "", len(zones), " (last one: bare ground)" if bare else ""
                 )
                 if zones
@@ -6596,6 +6661,14 @@ class PPEDockWidget(QDockWidget):
             QFrame#paleCard[compact="true"] QToolButton#paleTitle { font-size: 12px; }
             QLabel#paleText { color: #4a3a12; }
             QLabel#findingTitle { color: #6b4500; font-weight: 700; }
+
+            QToolButton#cardToggle {
+                text-align: left; border: none; background: transparent; padding: 0;
+                color: #17473a; font-weight: 700; font-size: 12px;
+            }
+            QToolButton#cardToggle:hover { color: #1d7550; }
+            QFrame#ppeFooter { background: #f3f6f4; border-top: 1px solid #d9e3dd; }
+            QLabel#zoneSwatch { border: 1px solid rgba(0, 0, 0, 60); border-radius: 4px; }
 
             QToolButton#sectionToggle {
                 text-align: left;

@@ -8,9 +8,22 @@ PPE separates plant pixels from soil in drone orthomosaics, with no training dat
 
 **How it works, in one paragraph.** PPE ranks the vegetation indices the image allows by how well they spread plant from soil. It splits the three best with four automatic thresholds (Otsu, CDF knee, k-means and multi-Otsu), and the twelve results vote. A pixel's vote is the share of those twelve that call it plant. Guards then remove shadows, algae on wet soil and grey objects. You choose the vote threshold with a live slider; for images with a NIR band PPE suggests one.
 
+## Quick start (5 minutes)
+
+1. **Image tab:** choose your orthomosaic and an output folder. The image appears on the map.
+2. **Run tab:** click **Run PPE**. It needs no settings for a first try.
+3. **Review tab:** move the slider until the mask on the map covers the plants and not the soil. PPE's suggestion is a good start. If one part of the field needs a different setting, use the **Zones** sub-tab.
+4. Click **Finalize mask** (always at the bottom of the Review tab). Then export bands, indices or plot statistics from the next tabs.
+
+The full guide with screenshots starts at [1. Install](#1-install).
+
+**New in 4.16.0:** a cleaner Review tab: *Finalize mask* stays at the bottom of the panel, each zone slider shows its colour on the map (and zones no longer show Redraw or ✕), *Check with your own labels* is folded until you open it, and a clicked slider can be nudged with the arrow keys (0.01) or Page Up / Page Down (0.05). The README starts with this Quick start.
+
 **New in 4.15.1:** the number of zones you choose is the number on the map (bare ground counts as one), and Review is split into three sub-tabs: *One threshold*, *Zones* and *Crops*.
 
 **New in 4.15.0:** zones are easier to trust and use: each zone's slider starts at PPE's suggestion for it, with a one-line summary; smooth zone borders; optional row-aware zones; click a wrong spot to fix its zone; save and load zone settings; check the mask with your own labelled points. Runs are faster (a 48-megapixel field: 8.0 → 5.8 s; *Make zones* 9.3 → 5.0 s) with identical results, and old runs are removed from the working cache automatically (the last 5 are kept).
+
+<details><summary>Older changes (4.14.2 and earlier)</summary>
 
 **New in 4.14.2:** bare ground is a zone of its own (no part of the field is left without a zone); *Show zones on the map* colours each zone (yellow = palest … blue = greenest, grey = bare ground); zones are undone in one click with no rerun; the map always zooms to the result.
 
@@ -33,6 +46,8 @@ PPE separates plant pixels from soil in drone orthomosaics, with no training dat
 - **Weeds are never labelled as plant** in Create labels and Training data; weeds can be a label class of their own ([section 14](#14-goal-create-labels-plant-and-soil-points-for-your-own-model)).
 - **Plant counter for crop rows**: plant spacing, automatic split of touching plants, Merge and Split tools.
 - **Faster and lighter** (same results), and **ready for QGIS 4**: works on QGIS 3.28 to 4.x.
+
+</details>
 
 The screenshots below are from a real run in QGIS 3.34 on a five-band multispectral image of a corn and soybean field (9371 × 10056 pixels). Red numbers in each picture match the numbered notes under it.
 
