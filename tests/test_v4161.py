@@ -258,3 +258,52 @@ class GoalLayout(unittest.TestCase):
         d.tabs.setCurrentIndex(2)
         d.goal.setCurrentIndex(d.goal.findData("training"))
         self.assertEqual(d.tabs.tabText(d.tabs.currentIndex()), "3 Review")  # nothing finalized: stays
+
+
+class QuickCount(unittest.TestCase):
+    """4.16.1: Quick count runs PPE, finalizes at the suggested threshold and counts, in one click."""
+
+    @classmethod
+    def setUpClass(cls):
+        from qgis.testing import start_app
+
+        start_app()
+
+    def test_one_click_count(self):
+        import time
+
+        from qgis.PyQt.QtWidgets import QApplication
+        from qgis.testing.mocked import get_iface
+
+        import ppe_qgis
+        from test_v43 import field, tif
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        img, _p, _w = field()
+        path = tif(os.path.join(root, "f.tif"), img, gdal.GDT_Float32)
+        plugin = ppe_qgis.classFactory(get_iface())
+        plugin.initGui()
+        plugin.run()
+        self.addCleanup(plugin.unload)
+        d = plugin.dock
+        self.assertFalse(d.count_now_button.isVisibleTo(d))  # Plant mask goal: hidden
+        d.goal.setCurrentIndex(d.goal.findData("count"))
+        self.assertTrue(d.count_now_button.isVisibleTo(d))
+        d.stacked_path.setText(path)
+        d.output_path.setText(os.path.join(root, "out"))
+        d.work_path.setText(os.path.join(root, "work"))
+        d.count_now_button.click()
+        seen, start = [], time.time()
+        while time.time() - start < 240:
+            QApplication.processEvents()
+            time.sleep(0.02)
+            if not seen or seen[-1] != plugin.current_action:
+                seen.append(plugin.current_action)
+            if plugin.current_action == "count" and not plugin.runner.is_running and not d.chain:
+                break
+        QApplication.processEvents()
+        self.assertEqual(seen, ["run", "apply", "count"])
+        self.assertTrue(d.result.get("mask_path"))
+        self.assertEqual(d.tabs.tabText(d.tabs.currentIndex()), "4 Count")
+        self.assertIn("36 plants counted", d.count_status.text())  # 4 rows x 9 plants

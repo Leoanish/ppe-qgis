@@ -426,8 +426,31 @@ class PPEPlugin:
     def _runner_state_changed(self, running):
         if self.dock is not None:
             self.dock.set_running(running, self.current_action)
+            if not running and getattr(self.dock, "chain_ready", False):
+                self.dock.chain_ready = False
+                QTimer.singleShot(0, self._chain_step)
+
+    def _chain_step(self):
+        """4.16.1 Quick count: start the next step once the last one has finished."""
+        d = self.dock
+        chain = list(getattr(d, "chain", None) or []) if d is not None else []
+        if not chain:
+            return
+        step = chain.pop(0)
+        d.chain = chain
+        if step == "apply":
+            d.append_log("Quick count: finalizing the mask at the suggested threshold {:.2f}.".format(d.threshold()))
+            d._emit_apply()
+        elif step == "count":
+            d.show_tab("count")
+            d._emit_count(False)
 
     def _job_succeeded(self, result):
+        if self.dock is not None and getattr(self.dock, "chain", None):
+            if self.current_action in ("run", "apply"):
+                self.dock.chain_ready = True  # the next step starts when this job's thread has ended
+            else:
+                self.dock.chain = []
         if self.current_action == "batch_run":
             self.dock.set_batch(result)
             done = sum(1 for e in result.get("items", []) if e.get("status") == "done")
@@ -666,6 +689,8 @@ class PPEPlugin:
         )
 
     def _job_failed(self, message):
+        if self.dock is not None:
+            self.dock.chain, self.dock.chain_ready = [], False  # a failed step ends a Quick count
         message = (
             friendly(message) or "PPE stopped without an error message; the Log box on the Run tab has the details."
         )

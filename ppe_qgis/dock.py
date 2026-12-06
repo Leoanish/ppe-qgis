@@ -842,6 +842,15 @@ class PPEDockWidget(QDockWidget):
         image_actions.addWidget(self.quick_run_button, 2)
         image_actions.addWidget(self.continue_button, 1)
         layout.addLayout(image_actions)
+        # 4.16.1: the quick counter: run, finalize at PPE's suggested threshold and count, in one click
+        self.count_now_button = QPushButton("⚡  Quick count: run, finalize and count")
+        self.count_now_button.setProperty("secondary", True)
+        self.count_now_button.setToolTip(
+            "Runs PPE, finalizes the mask at PPE's suggested threshold and counts the plants, in one go. "
+            "To check the threshold first, use Run PPE now and the Review tab instead."
+        )
+        self.count_now_button.setVisible(False)
+        layout.addWidget(self.count_now_button)
         layout.addStretch()
         return self._scroll_tab(page)
 
@@ -1460,6 +1469,8 @@ class PPEDockWidget(QDockWidget):
         self._goal_texts(goal)
         if hasattr(self, "quick_run_button"):  # Create labels has its own one-click step
             self.quick_run_button.setVisible("run" in self.GOAL_TABS[goal])
+        if hasattr(self, "count_now_button"):
+            self.count_now_button.setVisible(goal == "count")
         index = self.goal.findData(goal)
         if index >= 0 and self.goal.currentIndex() != index:
             self.goal.blockSignals(True)
@@ -1478,6 +1489,15 @@ class PPEDockWidget(QDockWidget):
         "training": "13-goal-training-data-tiles-and-labels-for-a-model",
         "labels": "14-goal-create-labels-plant-and-soil-points-for-your-own-model",
     }
+
+    def _quick_count(self):
+        """Run → Finalize (suggested threshold) → Count; the plugin starts each step when the last one ends."""
+        if not self.generate_button.isEnabled():
+            return
+        self.chain = ["apply", "count"]
+        self._quick_run()
+        if not getattr(self, "_busy", False):
+            self.chain = []  # the run did not start (a message said why)
 
     def _quick_run(self):
         if not self.generate_button.isEnabled():
@@ -3525,6 +3545,7 @@ class PPEDockWidget(QDockWidget):
         )
         self.review_button.clicked.connect(lambda: self.show_tab("review"))
         self.quick_run_button.clicked.connect(self._quick_run)
+        self.count_now_button.clicked.connect(self._quick_count)
         self.goal.currentIndexChanged.connect(self._goal_changed)
         self.generate_button.clicked.connect(self._emit_generate)
         self.cancel_button.clicked.connect(self.cancel_requested)
@@ -5018,7 +5039,7 @@ class PPEDockWidget(QDockWidget):
             visible = share >= self.FINDING_SHOW or self.finding_state(code) is not None
             if code in self.WEED_CODES and self._weeds_found():
                 visible = True  # always listed once rows were found
-            row["holder"].setVisible(visible)
+            row["holder"].setVisible(bool(visible))
             if visible:
                 mark, name, note = self.FINDING_TEXT[code]
                 rgb = {c: col for c, col, _n in FINDING_COLOURS}[code]
