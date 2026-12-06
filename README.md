@@ -17,6 +17,8 @@ PPE separates plant pixels from soil in drone orthomosaics, with no training dat
 
 The full guide with screenshots starts at [1. Install](#1-install).
 
+**New in 4.16.1:** export works when the finalized mask and the image share a pixel grid but GDAL words their CRS differently (for example a CRS kept in a `.aux.xml` file, or a local or ESRI-style CRS); this used to stop the export with *Finalized mask CRS or pixel grid does not match the source imagery*. **Save diagnostic log…** (Run and Export tabs, and in every error message) saves one text file with the versions, image and mask details, settings, recent errors and processing logs: send it to the author when something goes wrong.
+
 **New in 4.16.0:** a cleaner Review tab: *Finalize mask* stays at the bottom of the panel, each zone slider shows its colour on the map (and zones no longer show Redraw or ✕), *Check with your own labels* is folded until you open it, and a clicked slider can be nudged with the arrow keys (0.01) or Page Up / Page Down (0.05). The README starts with this Quick start.
 
 **New in 4.15.1:** the number of zones you choose is the number on the map (bare ground counts as one), and Review is split into three sub-tabs: *One threshold*, *Zones* and *Crops*.

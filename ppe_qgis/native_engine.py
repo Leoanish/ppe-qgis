@@ -443,6 +443,144 @@ def named_band_map(ds):
     return found
 
 
+def _srs(wkt):
+    if not wkt:
+        return None
+    srs = osr.SpatialReference()
+    try:
+        if srs.SetFromUserInput(wkt) != 0:
+            return None
+    except Exception:
+        return None
+    srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    return srs
+
+
+def _crs_words(srs):
+    """The parts of a CRS that decide where a coordinate is: kind, linear unit and projection parameters."""
+    if srs is None:
+        return None
+    words = [bool(srs.IsProjected()), bool(srs.IsGeographic()), bool(srs.IsLocal()), round(srs.GetLinearUnits(), 9)]
+    if srs.IsProjected():
+        for name in ("central_meridian", "latitude_of_origin", "scale_factor", "false_easting", "false_northing",
+                     "standard_parallel_1", "standard_parallel_2"):
+            words.append(round(srs.GetProjParm(name, 0.0), 9))
+        words.append(round(srs.GetSemiMajor(), 3))
+    return words
+
+
+def same_crs(wkt_a, wkt_b):
+    """True when two CRS descriptions mean the same CRS, however they are worded (4.16.1).
+
+    GDAL can word one CRS in several ways: an EPSG code with or without authority tags, ESRI or WKT1 or WKT2
+    names, LOCAL_CS with or without a datum. A CRS missing on either side counts as the same (nothing to
+    compare). Compared in order: the exact text, OSR IsSame (ignoring axis order), then the projection
+    parameters, linear unit and ellipsoid."""
+    if not wkt_a or not wkt_b or wkt_a == wkt_b:
+        return True
+    a, b = _srs(wkt_a), _srs(wkt_b)
+    if a is None or b is None:
+        return False
+    try:
+        if a.IsSame(b, ["IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES", "CRITERION=EQUIVALENT_EXCEPT_AXIS_ORDER_GEOGCRS"]):
+            return True
+    except Exception:
+        pass
+    if a.IsLocal() and b.IsLocal():
+        return abs(a.GetLinearUnits() - b.GetLinearUnits()) < 1e-9
+    return _crs_words(a) == _crs_words(b)
+
+
+def crs_label(wkt):
+    srs = _srs(wkt)
+    if srs is None:
+        return "none" if not wkt else "unreadable"
+    name = srs.GetName() or "unnamed"
+    code = srs.GetAuthorityCode(None)
+    return "{}{}".format(name, " (EPSG:{})".format(code) if code and srs.GetAuthorityName(None) == "EPSG" else "")
+
+
+def grid_match(ds, template):
+    """Compare a raster's grid with the template's (4.16.1). Same grid = same rows and columns, and a
+    geotransform within a thousandth of a pixel; the CRS wording does not matter (see same_crs)."""
+    gt_a, gt_b = ds.GetGeoTransform(), template.GetGeoTransform()
+    px = max(abs(gt_b[1]), abs(gt_b[5]), abs(gt_b[2]), abs(gt_b[4]), 1e-12)
+    same_size = ds.RasterXSize == template.RasterXSize and ds.RasterYSize == template.RasterYSize
+    origin_ok = abs(gt_a[0] - gt_b[0]) <= 1e-3 * px and abs(gt_a[3] - gt_b[3]) <= 1e-3 * px
+    steps_ok = all(abs(gt_a[i] - gt_b[i]) <= 1e-6 * px + 1e-12 for i in (1, 2, 4, 5))
+    wkt_a, wkt_b = ds.GetProjection(), template.GetProjection()
+    crs_same = same_crs(wkt_a, wkt_b)
+    note = ""
+    if wkt_a != wkt_b and wkt_a and wkt_b:
+        note = (
+            "the mask's CRS is worded differently from the image's ({} vs {}) but means the same CRS."
+            if crs_same
+            else "the mask's CRS ({}) differs from the image's ({})."
+        ).format(crs_label(wkt_a), crs_label(wkt_b))
+    elif bool(wkt_a) != bool(wkt_b):
+        note = "only one of mask and image has a CRS ({} vs {}); the image's is used.".format(
+            crs_label(wkt_a), crs_label(wkt_b)
+        )
+
+    def extent(d, gt):
+        xs = [gt[0] + gt[1] * c + gt[2] * r for c in (0, d.RasterXSize) for r in (0, d.RasterYSize)]
+        ys = [gt[3] + gt[4] * c + gt[5] * r for c in (0, d.RasterXSize) for r in (0, d.RasterYSize)]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    ea, eb = extent(ds, gt_a), extent(template, gt_b)
+    if crs_same:
+        overlaps = ea[0] < eb[2] and eb[0] < ea[2] and ea[1] < eb[3] and eb[1] < ea[3]
+    else:
+        overlaps = True  # different CRSs: gdal.Warp finds out; an empty result is refused there
+    same_grid = same_size and origin_ok and steps_ok and crs_same
+    grid_note = (
+        "mask {} x {} px, pixel {:.6g} at ({:.6f}, {:.6f}); image {} x {} px, pixel {:.6g} at ({:.6f}, {:.6f})"
+        "{}.".format(
+            ds.RasterXSize, ds.RasterYSize, abs(gt_a[1]), gt_a[0], gt_a[3],
+            template.RasterXSize, template.RasterYSize, abs(gt_b[1]), gt_b[0], gt_b[3],
+            "" if crs_same else "; CRS differs",
+        )
+    )
+    return {"same_grid": same_grid, "crs_same": crs_same, "crs_note": note, "grid_note": grid_note,
+            "overlaps": overlaps}
+
+
+def align_to_grid(ds, template, vrt_path):
+    """ds resampled (nearest neighbour) onto the template's grid, as a lazy in-memory VRT; None if GDAL fails
+    or the result holds no data."""
+    gt = template.GetGeoTransform()
+    w, h = template.RasterXSize, template.RasterYSize
+    xs = [gt[0], gt[0] + gt[1] * w]
+    ys = [gt[3], gt[3] + gt[5] * h]
+    nodata = ds.GetRasterBand(1).GetNoDataValue()
+    kw = dict(
+        format="VRT",
+        outputBounds=(min(xs), min(ys), max(xs), max(ys)),
+        width=w,
+        height=h,
+        resampleAlg="near",
+        dstNodata=255 if nodata is None else nodata,
+    )
+    src_wkt, dst_wkt = ds.GetProjection(), template.GetProjection()
+    if src_wkt and dst_wkt and not same_crs(src_wkt, dst_wkt):
+        kw.update(srcSRS=src_wkt, dstSRS=dst_wkt)
+    elif dst_wkt:
+        kw.update(srcSRS=dst_wkt, dstSRS=dst_wkt)
+    try:
+        out = gdal.Warp(vrt_path, ds, **kw)
+    except Exception:
+        return None
+    if out is None:
+        return None
+    if gt[2] or gt[4]:
+        return None  # rotated image grids are not resampled
+    sample = out.GetRasterBand(1).ReadAsArray(buf_xsize=min(w, 512), buf_ysize=min(h, 512))
+    fill = 255 if nodata is None else nodata
+    if sample is None or not np.any(sample != fill):
+        return None
+    return out
+
+
 def safe_gdal_open(path):
     """Open a raster dataset with actionable diagnostics for cloud-provider (OneDrive/iCloud) dehydration locks."""
     if not path or not os.path.exists(path):
@@ -3030,7 +3168,7 @@ class NativePPEEngine:
                 raise ValueError("Band rasters must have matching rows and columns. Align them in QGIS first.")
             if (
                 not np.allclose(ds.GetGeoTransform(), self.template.GetGeoTransform(), rtol=0, atol=1e-9)
-                or ds.GetProjection() != self.template.GetProjection()
+                or not same_crs(ds.GetProjection(), self.template.GetProjection())
             ):
                 raise ValueError(
                     "Band rasters must share the same CRS, extent, and pixel grid. Align them in QGIS first."
@@ -5325,14 +5463,37 @@ class NativePPEEngine:
         return value or "band"
 
     def _check_mask_grid(self, mask):
-        if mask.RasterXSize != self.width or mask.RasterYSize != self.height:
-            raise ValueError("Finalized mask dimensions do not match the source imagery.")
-        tolerance = max(1e-10, max(abs(x) for x in self.template.GetGeoTransform()) * 1e-12)
-        if (
-            any(abs(a - b) > tolerance for a, b in zip(mask.GetGeoTransform(), self.template.GetGeoTransform()))
-            or mask.GetProjection() != self.template.GetProjection()
-        ):
+        """The finalized mask on the source image's pixel grid (see aligned_mask); kept by this name for callers."""
+        return self._align_mask(mask)
+
+    def _align_mask(self, mask):
+        """Return the finalized mask on the source image's pixel grid.
+
+        4.16.1: the mask used to be refused whenever its CRS text differed from the image's. The text often
+        differs although the CRS is the same: when the image keeps its CRS in a .aux.xml file, or has a local
+        (engineering) or ESRI-style CRS, GDAL writes it into the mask's GeoTIFF keys and reads it back worded
+        differently. Now a mask with the same size and pixel grid (to a thousandth of a pixel) is used as it is,
+        whatever the CRS wording; a mask on a different grid is resampled onto the image's grid (nearest
+        neighbour) when the two overlap. Only a mask that does not overlap the image is refused."""
+        info = grid_match(mask, self.template)
+        if info["crs_note"]:
+            self.log_cb("Mask check: " + info["crs_note"])
+        if info["same_grid"]:
+            return mask
+        self.log_cb("Mask check: " + info["grid_note"])
+        if not info["overlaps"]:
+            raise ValueError(
+                "The finalized mask does not cover this image (it was probably made for another image). Run PPE "
+                "on this image and finalize again, or choose the image the mask was made for on tab 1."
+            )
+        aligned = align_to_grid(mask, self.template, "/vsimem/ppe_aligned_mask_{}.vrt".format(id(self)))
+        if aligned is None:
             raise ValueError("Finalized mask CRS or pixel grid does not match the source imagery.")
+        self.log_cb(
+            "The mask was resampled onto the image's pixel grid ({} x {} pixels, nearest neighbour) for this "
+            "export.".format(self.width, self.height)
+        )
+        return aligned
 
     def export_plant_only(self, cfg):
         """Export original bands and/or all computable VIs with non-plant set to NoData."""
@@ -5342,7 +5503,7 @@ class NativePPEEngine:
         mask = safe_gdal_open(cfg.get("mask_path", ""))
         if mask is None:
             raise ValueError("The finalized plant mask is missing or unreadable.")
-        self._check_mask_grid(mask)
+        mask = self._align_mask(mask)
         export_root = os.path.abspath(os.path.expanduser(cfg["export_dir"]))
         os.makedirs(export_root, exist_ok=True)
         action = cfg.get("action", "export_all")
@@ -5537,7 +5698,7 @@ class NativePPEEngine:
         mask = safe_gdal_open(cfg.get("mask_path", ""))
         if mask is None:
             raise ValueError("The finalized plant mask is missing or unreadable.")
-        self._check_mask_grid(mask)
+        mask = self._align_mask(mask)
         vector, layer, info = open_plot_file(cfg.get("aoi_path", ""), cfg.get("aoi_layer") or None)
         if info["note"]:
             self.log_cb("Plot file: {}.".format(info["note"]))

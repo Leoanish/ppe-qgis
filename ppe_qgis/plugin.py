@@ -29,6 +29,7 @@ from .layer_utils import (
     zoom_to_layer,
     ROLE_KEY,
 )
+from . import diagnostics
 from .errors import friendly
 from .process_runner import describe_error, PPEPreviewRunner, PPEProcessRunner
 from .native_engine import clean_old_runs, load_batch_result
@@ -63,8 +64,10 @@ class PPEPlugin:
         self.action.triggered.connect(self.run)
         self.iface.addToolBarIcon(self.action)
         self.iface.addPluginToRasterMenu("Plant Pixel Extractor", self.action)
+        diagnostics.install()  # 4.16.1: remember PPE's Python errors for the diagnostic log
 
     def unload(self):
+        diagnostics.uninstall()
         if self.runner.is_running:
             self.runner.cancel()
         if self.action is not None:

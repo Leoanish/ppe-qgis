@@ -77,6 +77,7 @@ from .native_engine import (
     ZONE_BLEND_M,
 )
 from .version import PLUGIN_VERSION
+from . import diagnostics
 
 _LOG = logging.getLogger(__name__)  # errors PPE deliberately ignores are kept here (debug level)
 
@@ -927,6 +928,7 @@ class PPEDockWidget(QDockWidget):
         self.log_view.setPlaceholderText("Processing details will appear here.")
         self.log_view.setMinimumHeight(200)
         layout.addWidget(self._collapsible("Processing log", self.log_view))
+        layout.addWidget(self._diagnostic_button())
         self.review_button = QPushButton("Review the mask  →")
         self.review_button.setProperty("secondary", True)
         self.review_button.setEnabled(False)
@@ -1155,6 +1157,7 @@ class PPEDockWidget(QDockWidget):
         layout.addWidget(self.export_progress)
         self.export_status = QLabel("Finalize the mask on tab 3 before exporting.")
         layout.addWidget(self._note(self.export_status))
+        layout.addWidget(self._diagnostic_button())
         layout.addStretch()
         return self._scroll_tab(page)
 
@@ -6508,8 +6511,78 @@ class PPEDockWidget(QDockWidget):
             )
 
     def show_error(self, message):
-        QMessageBox.critical(self, "Plant Pixel Extractor", message)
+        """The error, with a button that saves the diagnostic log at once (4.16.1)."""
+        self._last_error = str(message or "")
+        diagnostics.record("Error shown: " + self._last_error)
         self._bar_for(getattr(self, "_action", "run")).setFormat("Failed")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setWindowTitle("Plant Pixel Extractor")
+        box.setText(self._last_error)
+        box.setInformativeText("To report it, save the diagnostic log and send it with a short note.")
+        save = box.addButton("Save diagnostic log…", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if box.clickedButton() is save:
+            self.save_diagnostic_log()
+
+    def _diagnostic_button(self):
+        """'Save diagnostic log…' (Run and Export tabs, and the error message)."""
+        button = QPushButton("Save diagnostic log…")
+        button.setProperty("secondary", True)
+        button.setToolTip(
+            "Save one text file with the PPE and QGIS versions, the image and mask details (size, CRS, pixel grid),"
+            " the settings, recent errors and the processing logs, to send when something goes wrong."
+        )
+        button.clicked.connect(lambda _checked=False: self.save_diagnostic_log())
+        self.diagnostic_buttons = getattr(self, "diagnostic_buttons", []) + [button]
+        return button
+
+    def diagnostic_state(self):
+        try:
+            config = self.build_config("run")
+        except Exception as err:
+            config = {"note": "settings could not be read: {}".format(err)}
+        return {
+            "config": config,
+            "result": dict(self.result or {}),
+            "log_text": self.log_view.toPlainText(),
+            "goal": self.goal.currentText(),
+            "tab": self.tabs.tabText(self.tabs.currentIndex()) if hasattr(self, "tabs") else "",
+            "last_error": getattr(self, "_last_error", ""),
+        }
+
+    def save_diagnostic_log(self, path=None):
+        """Ask where to save the diagnostic log (beside the outputs by default) and write it. Returns the path."""
+        state = self.diagnostic_state()
+        if path is None:
+            folder = (state["config"] or {}).get("output_dir") or QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.DocumentsLocation
+            )
+            if not os.path.isdir(folder):
+                folder = os.path.expanduser("~")
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Save the PPE diagnostic log", os.path.join(folder, diagnostics.default_name()),
+                "Text file (*.txt)"
+            )
+            if not path:
+                return ""
+        try:
+            diagnostics.write_report(path, state)
+        except Exception as err:
+            QMessageBox.warning(self, "Plant Pixel Extractor", "The diagnostic log could not be saved: {}".format(err))
+            return ""
+        self.append_log("Diagnostic log saved: {}".format(path))
+        try:
+            from qgis.utils import iface as _iface
+
+            _iface.messageBar().pushMessage(
+                "Plant Pixel Extractor", "Diagnostic log saved: {}".format(path), level=Qgis.MessageLevel.Success,
+                duration=8
+            )
+        except Exception:
+            pass
+        return path
 
     def closeEvent(self, event):
         self._save_settings()
