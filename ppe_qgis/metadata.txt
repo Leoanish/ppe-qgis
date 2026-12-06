@@ -18,6 +18,7 @@ tracker=https://github.com/Leoanish/ppe-qgis/issues
 homepage=https://github.com/Leoanish/ppe-qgis
 changelog=4.16.1:
     - Export no longer stops with "Finalized mask CRS or pixel grid does not match the source imagery" when the mask and image share the same pixel grid but GDAL words their CRS differently (CRS kept in a .aux.xml file, local/engineering or ESRI-style CRS). A mask on a different grid is resampled onto the image's grid when they overlap.
+    - Each goal shows on the shared steps too: a 'Steps:' line under Goal, goal-specific titles on Run and Review, and the Finalize button says what comes next (e.g. 'Finalize mask, then count →'). Switching goal after Finalize goes straight to the new goal's own step.
     - Save diagnostic log… (Run and Export tabs, and in every error message): one text file with the PPE, QGIS, GDAL and system versions, image and mask details (size, CRS, pixel grid), settings, recent Python errors and the processing logs, to send when something goes wrong.
     4.16.0:
     - Review: Finalize mask is pinned to the bottom of the panel, so it is always in view.

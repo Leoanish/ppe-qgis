@@ -207,3 +207,54 @@ class DiagnosticLog(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GoalLayout(unittest.TestCase):
+    """4.16.1: tabs 1-3 are shared, but a goal change shows on them (steps line, titles, Finalize button)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from qgis.testing import start_app
+
+        start_app()
+
+    def setUp(self):
+        from qgis.testing.mocked import get_iface
+
+        import ppe_qgis
+
+        self.plugin = ppe_qgis.classFactory(get_iface())
+        self.plugin.initGui()
+        self.plugin.run()
+        self.d = self.plugin.dock
+
+    def tearDown(self):
+        self.plugin.unload()
+
+    def _tabs(self):
+        return [self.d.tabs.tabText(i) for i in range(self.d.tabs.count())]
+
+    def test_each_goal_has_its_own_tabs_and_texts(self):
+        d = self.d
+        d.goal.setCurrentIndex(d.goal.findData("count"))
+        self.assertEqual(self._tabs(), ["1 Image", "2 Run", "3 Review", "4 Count", "5 Batch"])
+        self.assertIn("Count", d.goal_steps.text())
+        self.assertIn("count", d.apply_button.text())
+        self.assertIn("count", d.review_title.text())
+        d.goal.setCurrentIndex(d.goal.findData("mask"))
+        self.assertEqual(self._tabs(), ["1 Image", "2 Run", "3 Review", "4 Export", "5 Plots", "6 Batch"])
+        self.assertEqual(d.apply_button.text(), "Finalize mask")
+        d.goal.setCurrentIndex(d.goal.findData("labels"))
+        self.assertEqual(self._tabs(), ["1 Image", "2 Labels"])
+
+    def test_finalized_mask_goes_to_the_new_goals_step(self):
+        d = self.d
+        d.tabs.setCurrentIndex(2)
+        d.result = {"mask_path": "/tmp/x.tif"}
+        d.goal.setCurrentIndex(d.goal.findData("count"))
+        self.assertEqual(d.tabs.tabText(d.tabs.currentIndex()), "4 Count")
+        d.result = {}
+        d.goal.setCurrentIndex(d.goal.findData("mask"))
+        d.tabs.setCurrentIndex(2)
+        d.goal.setCurrentIndex(d.goal.findData("training"))
+        self.assertEqual(d.tabs.tabText(d.tabs.currentIndex()), "3 Review")  # nothing finalized: stays

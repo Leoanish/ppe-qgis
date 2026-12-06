@@ -424,6 +424,12 @@ class PPEDockWidget(QDockWidget):
         self.help_button.clicked.connect(self._open_help)
         goal_row.addWidget(self.help_button)
         header_layout.addLayout(goal_row)
+        # 4.16.1: the steps of the chosen goal, so a goal change is seen on every tab
+        self.goal_steps = QLabel("")
+        self.goal_steps.setObjectName("ppeSubtitle")
+        self.goal_steps.setWordWrap(True)
+        self.goal_steps.setMinimumWidth(1)
+        header_layout.addWidget(self.goal_steps)
         root.addWidget(header)
 
         self.tabs = QTabWidget()
@@ -844,6 +850,7 @@ class PPEDockWidget(QDockWidget):
 
         title = QLabel("Find the plants")
         title.setObjectName("sectionTitle")
+        self.run_title = title
         detail = QLabel(
             "Press Run PPE. PPE finds plant and soil in the whole image on its own, with nothing to set, and gives "
             "every pixel a plant vote from 0 (soil) to 1 (plant). You choose the final mask in the next step."
@@ -941,9 +948,11 @@ class PPEDockWidget(QDockWidget):
 
         title = QLabel("Review plant mask")
         title.setObjectName("sectionTitle")
+        self.review_title = title
         help_text = QLabel(
             "Move the slider to preview the mask on the map. Nothing is written until you finalize the mask."
         )
+        self.review_hint = help_text
         help_text.setWordWrap(True)
         help_text.setObjectName("ppeHint")
         layout.addWidget(title)
@@ -1444,6 +1453,7 @@ class PPEDockWidget(QDockWidget):
         elif current is not None:
             self.tabs.setCurrentIndex(3)  # was on the old goal's own step: go to this goal's
         self._goal = goal
+        self._goal_texts(goal)
         if hasattr(self, "quick_run_button"):  # Create labels has its own one-click step
             self.quick_run_button.setVisible("run" in self.GOAL_TABS[goal])
         index = self.goal.findData(goal)
@@ -1486,9 +1496,54 @@ class PPEDockWidget(QDockWidget):
         index = self.tabs.indexOf(widget) if widget is not None else -1
         return index + 1 if index >= 0 else None
 
+    # 4.16.1: tabs 1-3 are shared, but their titles and the Finalize button say what the goal is for
+    GOAL_TEXTS = {
+        "mask": (
+            "Find the plants",
+            "Review plant mask",
+            "Move the slider to preview the mask on the map. Nothing is written until you finalize the mask.",
+            "Finalize mask",
+        ),
+        "count": (
+            "Find the plants to count",
+            "Review the mask to count from",
+            "Move the slider until every crop plant is in the mask. Plants are counted from the finalized mask on"
+            " tab 4 (Count).",
+            "Finalize mask, then count  →",
+        ),
+        "training": (
+            "Find the plants for the training labels",
+            "Review the mask behind the labels",
+            "Move the slider to preview the mask on the map. Training tiles on tab 4 take their labels from it.",
+            "Finalize mask, then make tiles  →",
+        ),
+    }
+
+    def _goal_texts(self, goal):
+        if not hasattr(self, "goal_steps"):
+            return
+        names = [self._pages[k][1] for k in self.GOAL_TABS.get(goal, ())]
+        self.goal_steps.setText("Steps: " + "  →  ".join(names))
+        texts = self.GOAL_TEXTS.get(goal)
+        if texts is None:
+            return
+        for attr, text in zip(("run_title", "review_title", "review_hint", "apply_button"), texts):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                widget.setText(text)
+
     def _goal_changed(self):
         old = getattr(self, "_goal", None)
+        on_shared_step = self.tabs.currentIndex() < 3
         self._apply_goal(self.goal.currentData())
+        if (
+            old != self._goal
+            and on_shared_step
+            and self._goal != "labels"
+            and (self.result or {}).get("mask_path")
+            and self.tabs.count() > 3
+        ):
+            self.tabs.setCurrentIndex(3)  # the mask is finalized: go straight to the new goal's own step
         self.settings.setValue("ppe_qgis/goal", self._goal)
         self._refresh_goal_buttons()
         if old != self._goal:
