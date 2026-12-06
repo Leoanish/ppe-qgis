@@ -24,6 +24,7 @@ from qgis.core import (
     QgsVectorLayerSimpleLabeling,
     QgsContrastEnhancement,
     QgsMultiBandColorRenderer,
+    QgsCoordinateTransform,
     QgsProject,
     QgsRasterLayer,
     QgsRasterShader,
@@ -189,10 +190,51 @@ def arrange_layers():
         _move(root, plants, 0)
 
 
+def _local_crs(crs):
+    """True for a local (engineering) CRS, e.g. the unnamed system Pix4D writes: it has no datum, so QGIS cannot
+    convert it to WGS 84 or any other CRS."""
+    try:
+        kind = getattr(Qgis, "CrsType", None)
+        if kind is not None and hasattr(crs, "type") and crs.type() == kind.Engineering:
+            return True
+    except Exception:
+        _LOG.debug("PPE: ignored error", exc_info=True)
+    wkt = crs.toWkt().lstrip().upper()
+    return wkt.startswith(("ENGCRS", "ENGINEERINGCRS", "LOCAL_CS", "LOCALCS"))
+
+
+def match_project_crs(layer):
+    """4.16.1: before a layer goes on the map, make sure the map can draw it. When the project has no CRS, or
+    the layer's CRS cannot be converted to the project's (a local Pix4D system and a WGS 84 project give QGIS's
+    'No transform is available ... (code 4096)'), the project takes the layer's CRS. Returns True if it changed."""
+    try:
+        crs = layer.crs()
+        project = QgsProject.instance()
+        if not crs.isValid() or project.crs() == crs:
+            return False
+        target = project.crs()
+        possible = target.isValid()
+        if possible:
+            check = getattr(QgsCoordinateTransform, "isTransformationPossible", None)
+            if check is not None:
+                possible = bool(check(crs, target))
+            if possible and (_local_crs(crs) != _local_crs(target)):
+                possible = False
+        if possible:
+            return False
+        project.setCrs(crs)
+        _LOG.info("PPE: project CRS set to the image's (%s): the map's CRS could not show it", crs.description())
+        return True
+    except Exception:
+        _LOG.debug("PPE: ignored error", exc_info=True)
+        return False
+
+
 def place_layer(layer, role, visible=True, parent=None):
     """Add a layer PPE made to the project at its place (see TOP_ORDER). Its legend starts
     folded, so the Layers panel stays short; the arrow beside it opens it."""
     layer.setCustomProperty(ROLE_KEY, role)
+    match_project_crs(layer)
     QgsProject.instance().addMapLayer(layer, False)
     root = QgsProject.instance().layerTreeRoot()
     if parent is not None:

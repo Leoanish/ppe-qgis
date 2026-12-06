@@ -307,3 +307,30 @@ class QuickCount(unittest.TestCase):
         self.assertTrue(d.result.get("mask_path"))
         self.assertEqual(d.tabs.tabText(d.tabs.currentIndex()), "4 Count")
         self.assertIn("36 plants counted", d.count_status.text())  # 4 rows x 9 plants
+
+
+class LocalCrsOnTheMap(unittest.TestCase):
+    """4.16.1: a Pix4D image with a local (engineering) CRS in a WGS 84 project: the project takes the image's CRS
+    instead of QGIS showing 'No transform is available ... (code 4096)'."""
+
+    @classmethod
+    def setUpClass(cls):
+        from qgis.testing import start_app
+
+        start_app()
+
+    def test_project_takes_a_local_crs_but_keeps_a_convertible_one(self):
+        from qgis.core import QgsCoordinateReferenceSystem, QgsProject, QgsRasterLayer
+
+        from ppe_qgis.layer_utils import match_project_crs
+
+        temp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(temp, ignore_errors=True))
+        project = QgsProject.instance()
+        for name, wkt, changes in (("local.tif", _local(), True), ("utm.tif", _utm(), False)):
+            path = os.path.join(temp, name)
+            make_image(path, wkt, aux=False)
+            project.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+            layer = QgsRasterLayer(path, name, "gdal")
+            self.assertEqual(match_project_crs(layer), changes, name)
+            self.assertEqual(project.crs() == layer.crs(), changes, name)
