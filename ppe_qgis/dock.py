@@ -763,6 +763,7 @@ class PPEDockWidget(QDockWidget):
         self.preview_status.setWordWrap(True)
         self.preview_status.setObjectName("ppeHint")
         options_form.addRow(self.preview_status)
+        options_form.addRow(self._crs_fix_box())
         self.ortho_type = QComboBox()
         self.ortho_type.addItem("Auto-detect", "auto")
         self.ortho_type.addItem("RGB", "rgb")
@@ -4036,7 +4037,134 @@ class PPEDockWidget(QDockWidget):
         self.preview_status.setText("Reading the image…")
         self.preview_requested.emit(config)
 
+    # ---- 4.16.1: images with a local (Pix4D) coordinate system ---------------------------------------
+    def _crs_fix_box(self):
+        box = QWidget()
+        column = QVBoxLayout(box)
+        column.setContentsMargins(0, 4, 0, 0)
+        column.setSpacing(4)
+        self.crs_note = QLabel("")
+        self.crs_note.setWordWrap(True)
+        self.crs_note.setMinimumWidth(1)
+        column.addWidget(self._note(self.crs_note))
+        self.crs_zone = QComboBox()
+        for hemi, base in (("N", 32600), ("S", 32700)):
+            for zone in range(1, 61):
+                self.crs_zone.addItem("WGS 84 / UTM zone {}{}".format(zone, hemi), base + zone)
+        last = int(self.settings.value("ppe_qgis/utm_epsg", 32617) or 32617)
+        self.crs_zone.setCurrentIndex(max(0, self.crs_zone.findData(last)))
+        self.crs_zone.setToolTip("The UTM zone the field lies in (most of Georgia, USA: 17N; west Georgia: 16N).")
+        self.crs_use = QPushButton("Use this zone")
+        self.crs_use.setProperty("secondary", True)
+        self.crs_undo = QPushButton("Back to the file's own system")
+        self.crs_undo.setProperty("secondary", True)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(self.crs_zone, 1)
+        row.addWidget(self.crs_use)
+        column.addLayout(row)
+        column.addWidget(self.crs_undo)
+        self.crs_use.clicked.connect(self._use_utm_zone)
+        self.crs_undo.clicked.connect(self._undo_utm_zone)
+        self.crs_box = box
+        box.setVisible(False)
+        return box
+
+    def _georefs(self):
+        try:
+            return json.loads(self.settings.value("ppe_qgis/georef", "{}") or "{}")
+        except Exception:
+            return {}
+
+    def _georef_for(self, path):
+        entry = self._georefs().get(os.path.abspath(path)) if path else None
+        if entry and os.path.isfile(entry.get("vrt", "")) and os.path.isfile(path):
+            return entry
+        return None
+
+    @staticmethod
+    def local_crs_info(path):
+        """(is_local, looks_like_utm) for a raster: a local/engineering CRS has no datum, so it cannot be placed on
+        the earth; UTM-like numbers (easting 100-900 km, northing 0-10 000 km) suggest it is UTM without the label."""
+        try:
+            ds = gdal.Open(path)
+        except Exception:
+            return False, False
+        if ds is None:
+            return False, False
+        wkt = ds.GetProjection() or ""
+        upper = wkt.lstrip().upper()
+        is_local = upper.startswith(("ENGCRS", "ENGINEERINGCRS", "LOCAL_CS", "LOCALCS"))
+        gt = ds.GetGeoTransform()
+        x, y = gt[0] + gt[1] * ds.RasterXSize / 2.0, gt[3] + gt[5] * ds.RasterYSize / 2.0
+        return is_local, (100000 <= x <= 900000 and 0 <= y <= 10000000)
+
+    def _show_crs_fix(self):
+        path = self.stacked_path.text().strip() if self.source_mode.currentData() == "stacked" else ""
+        is_local, utm_like = self.local_crs_info(path) if path and os.path.isfile(path) else (False, False)
+        georef = self._georef_for(path) if path else None
+        self.crs_box.setVisible(bool(is_local or georef))
+        if not (is_local or georef):
+            return
+        if georef:
+            index = self.crs_zone.findData(int(georef["epsg"]))
+            self.crs_note.setText(
+                "Read as {} (EPSG:{}). The original file is not changed; masks and exports get this coordinate "
+                "system, so they line up with basemaps and plot files.".format(
+                    self.crs_zone.itemText(index) if index >= 0 else "UTM", georef["epsg"]
+                )
+            )
+        else:
+            self.crs_note.setText(
+                "This image has no real coordinate system (a local one, as Pix4D writes), so QGIS cannot place it on"
+                " the earth or line it up with basemaps and plot files."
+                + (
+                    " Its coordinates look like UTM metres: choose the UTM zone it was flown in."
+                    if utm_like
+                    else " Its coordinates do not look like UTM; assign the right system in QGIS (Raster > Projections"
+                    " > Assign Projection) if you know it."
+                )
+            )
+        for w in (self.crs_zone, self.crs_use):
+            w.setVisible(not georef and utm_like)
+        self.crs_undo.setVisible(bool(georef))
+
+    def _use_utm_zone(self):
+        path = self.stacked_path.text().strip()
+        if not path or not os.path.isfile(path):
+            return
+        epsg = int(self.crs_zone.currentData())
+        folder = self.work_path.text().strip() or self.output_path.text().strip() or os.path.dirname(path)
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(path))[0])
+        vrt = os.path.join(folder, "ppe_georef", "{}_epsg{}.vrt".format(stem, epsg))
+        try:
+            os.makedirs(os.path.dirname(vrt), exist_ok=True)
+            out = gdal.Translate(vrt, path, format="VRT", outputSRS="EPSG:{}".format(epsg))
+            if out is None:
+                raise RuntimeError("GDAL could not write {}".format(vrt))
+            out = None
+        except Exception as err:
+            QMessageBox.warning(self, "Plant Pixel Extractor", "The UTM zone could not be used: {}".format(err))
+            return
+        georefs = self._georefs()
+        georefs[os.path.abspath(path)] = {"vrt": vrt, "epsg": epsg}
+        self.settings.setValue("ppe_qgis/georef", json.dumps(georefs))
+        self.settings.setValue("ppe_qgis/utm_epsg", epsg)
+        self.append_log("Coordinate system: {} read as EPSG:{} (through {}).".format(path, epsg, vrt))
+        self._show_crs_fix()
+        self._request_preview()
+
+    def _undo_utm_zone(self):
+        path = self.stacked_path.text().strip()
+        georefs = self._georefs()
+        georefs.pop(os.path.abspath(path), None)
+        self.settings.setValue("ppe_qgis/georef", json.dumps(georefs))
+        self._show_crs_fix()
+        self._request_preview()
+
     def set_preview(self, result):
+        if hasattr(self, "crs_box"):
+            self._show_crs_fix()
         sources = [p for p in result.get("rgb_sources") or [] if p] or [result.get("rgb_path")]
         self._image_grid_path = sources[0] if sources and sources[0] else None
         if self.aoi_path.text().strip():
@@ -4224,6 +4352,11 @@ class PPEDockWidget(QDockWidget):
         # 4.6.6: each image gets its own folder in the output folder (as a batch image does), so two
         # images never overwrite each other's mask, count or labels. The batch keeps its own layout.
         name = self.image_name()
+        georef = self._georef_for(config["stacked_path"]) if mode == "stacked" else None
+        if georef:  # 4.16.1: a local-CRS image read through a VRT with the UTM zone the user chose
+            config["georef_from"] = config["stacked_path"]
+            config["assigned_crs"] = "EPSG:{}".format(georef["epsg"])
+            config["stacked_path"] = georef["vrt"]
         if name and config["output_dir"] and not action.startswith("batch"):
             config["output_root"] = config["output_dir"]
             config["output_dir"] = os.path.join(config["output_dir"], name)

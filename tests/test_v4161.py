@@ -334,3 +334,56 @@ class LocalCrsOnTheMap(unittest.TestCase):
             layer = QgsRasterLayer(path, name, "gdal")
             self.assertEqual(match_project_crs(layer), changes, name)
             self.assertEqual(project.crs() == layer.crs(), changes, name)
+
+
+class UtmForLocalCrs(unittest.TestCase):
+    """4.16.1: a local-CRS image with UTM numbers can be read as a chosen UTM zone (through a VRT; file unchanged)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from qgis.testing import start_app
+
+        start_app()
+
+    def setUp(self):
+        from qgis.testing.mocked import get_iface
+
+        import ppe_qgis
+
+        self.temp = tempfile.mkdtemp()
+        self.plugin = ppe_qgis.classFactory(get_iface())
+        self.plugin.initGui()
+        self.plugin.run()
+        self.d = self.plugin.dock
+        self.d._request_preview = lambda: None  # no background preview thread in this test
+
+    def tearDown(self):
+        self.d._undo_utm_zone()
+        self.plugin.unload()
+        __import__("shutil").rmtree(self.temp, ignore_errors=True)
+
+    def test_choose_a_zone(self):
+        d = self.d
+        path = os.path.join(self.temp, "pix4d.tif")
+        make_image(path, _local(), aux=False)
+        self.assertEqual(d.local_crs_info(path), (True, True))
+        d.source_mode.setCurrentIndex(d.source_mode.findData("stacked"))
+        d.stacked_path.setText(path)
+        d.work_path.setText(os.path.join(self.temp, "work"))
+        d._show_crs_fix()
+        self.assertTrue(d.crs_box.isVisibleTo(d) or not d.isVisible())
+        self.assertFalse(d.crs_use.isHidden())
+        d.crs_zone.setCurrentIndex(d.crs_zone.findData(32617))
+        d._use_utm_zone()
+        cfg = d.build_config("run")
+        self.assertTrue(cfg["stacked_path"].endswith("_epsg32617.vrt"))
+        self.assertEqual(cfg["georef_from"], path)
+        srs = osr.SpatialReference(wkt=gdal.Open(cfg["stacked_path"]).GetProjection())
+        self.assertEqual(srs.GetAuthorityCode(None), "32617")
+        self.assertTrue(osr.SpatialReference(wkt=gdal.Open(path).GetProjection()).IsLocal())  # original unchanged
+        self.assertTrue(d.crs_use.isHidden() and not d.crs_undo.isHidden())
+        d._undo_utm_zone()
+        self.assertEqual(d.build_config("run")["stacked_path"], path)
+        utm = os.path.join(self.temp, "utm.tif")
+        make_image(utm, _utm(), aux=False)
+        self.assertEqual(d.local_crs_info(utm)[0], False)

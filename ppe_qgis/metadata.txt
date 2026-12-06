@@ -21,6 +21,7 @@ changelog=4.16.1:
     - Each goal shows on the shared steps too: a 'Steps:' line under Goal, goal-specific titles on Run and Review, and the Finalize button says what comes next (e.g. 'Finalize mask, then count →'). Switching goal after Finalize goes straight to the new goal's own step.
     - Plant counter: Quick count (suggested threshold) on the Image tab runs PPE, finalizes the mask at PPE's suggested threshold and counts the plants in one click; Run and Review stay for checking the threshold first.
     - Images with a local (Pix4D, unnamed) coordinate system open without QGIS's "No transform is available ... (code 4096)": when the map's CRS cannot show the image, the project takes the image's CRS.
+    - Images with a local coordinate system whose numbers look like UTM: tab 1 offers 'Use this zone' (UTM zone list, remembered); PPE then reads the image as that zone through a small VRT (the original file is unchanged), so masks, counts and exports carry a real CRS and line up with basemaps and plot files. 'Back to the file's own system' undoes it.
     - Save diagnostic log… (Run and Export tabs, and in every error message): one text file with the PPE, QGIS, GDAL and system versions, image and mask details (size, CRS, pixel grid), settings, recent Python errors and the processing logs, to send when something goes wrong.
     4.16.0:
     - Review: Finalize mask is pinned to the bottom of the panel, so it is always in view.
