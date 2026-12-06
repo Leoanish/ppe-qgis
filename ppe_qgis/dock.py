@@ -851,6 +851,8 @@ class PPEDockWidget(QDockWidget):
         title = QLabel("Find the plants")
         title.setObjectName("sectionTitle")
         self.run_title = title
+        title.setWordWrap(True)  # goal titles differ in length (4.16.1)
+        title.setMinimumWidth(1)
         detail = QLabel(
             "Press Run PPE. PPE finds plant and soil in the whole image on its own, with nothing to set, and gives "
             "every pixel a plant vote from 0 (soil) to 1 (plant). You choose the final mask in the next step."
@@ -949,6 +951,8 @@ class PPEDockWidget(QDockWidget):
         title = QLabel("Review plant mask")
         title.setObjectName("sectionTitle")
         self.review_title = title
+        title.setWordWrap(True)
+        title.setMinimumWidth(1)
         help_text = QLabel(
             "Move the slider to preview the mask on the map. Nothing is written until you finalize the mask."
         )
@@ -1512,8 +1516,8 @@ class PPEDockWidget(QDockWidget):
             "Finalize mask, then count  →",
         ),
         "training": (
-            "Find the plants for the training labels",
-            "Review the mask behind the labels",
+            "Find the plants for training",
+            "Review the mask for training",
             "Move the slider to preview the mask on the map. Training tiles on tab 4 take their labels from it.",
             "Finalize mask, then make tiles  →",
         ),
