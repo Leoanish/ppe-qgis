@@ -3,7 +3,7 @@ name=Plant Pixel Extractor
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=Plant and soil segmentation for RGB, multispectral and hyperspectral drone imagery.
-version=4.16.1
+version=4.17.0
 author=Anish Bhattarai
 email=leoanish9@gmail.com
 about=Plant Pixel Extractor (PPE) separates plant pixels from soil in drone orthomosaics without training data. It ranks the vegetation indices the image allows by how well they spread plant from soil, splits the three best with four automatic thresholds (Otsu, CDF knee, k-means, multi-Otsu) and lets the twelve results vote. Guards remove shadows, algae on wet soil and grey objects. Works with RGB cameras, multispectral sensors (MicaSense, Sequoia, DJI and others, as one file, a folder or separate band files) and hyperspectral cubes; thermal bands are ignored. The image appears on the map as soon as it is chosen, a live slider previews the mask, and results export as rasters, per-band and per-index layers, and plot statistics for an AOI. A Batch tab runs a whole folder of images and lets you review each mask. Two more goals use the same mask: a plant counter (early season) that proposes one point per plant, finds the crop rows itself and marks plants between rows as possible weeds, which you then check and correct on the map with add, remove and plant or weed tools; after a run, weeds between and inside the crop rows are listed in What PPE found, you review them on the map with one click per plant, and leave them out for a clean crop-only mask; training data for a fast plant and soil model, image tiles with PPE labels and no hand labelling (the included tools/ppe_train.py trains, checks and updates the model outside QGIS and needs PyTorch); and create labels for your own machine-learning model: plant, soil and (optionally) weed points from clear pixels only, weeds never labelled as plant, spread over the whole range of the image by conditioned Latin hypercube sampling, optionally inside an area you draw, which you check on the map and grow into buffers that never cross into the other class. No extra installation: it uses the GDAL and NumPy that ship with QGIS. Works on QGIS 3.28 to 4.x; tested on QGIS 3.34 (Linux); feedback from Windows and macOS users is welcome.
@@ -16,7 +16,15 @@ tags=drone,raster,plant,canopy,multispectral,vegetation,segmentation,plant count
 repository=https://github.com/Leoanish/ppe-qgis
 tracker=https://github.com/Leoanish/ppe-qgis/issues
 homepage=https://github.com/Leoanish/ppe-qgis
-changelog=4.16.1:
+changelog=4.17.0:
+    - Review: One threshold, Zones and Crops are used one at a time. Making zones replaces drawn crops (after asking); the Crops tab offers 'Remove the zones and draw crops'. While zones set the mask, the One threshold slider folds away with a note and '↺ Back to one threshold'.
+    - One threshold suggests 'Try zones →' when one slider is not right everywhere. Zones: no separate 'Use zones' tick; set the number and press Make/Remake zones; shorter help under ⓘ.
+    - 'Check with your own labels' is removed from the panel.
+    - Export: 'Use this mask on another image' puts the finalized mask on another image of the same field (another sensor or flight) and writes its bands with soil set to NoData; coarser images (e.g. thermal) also get ppe_plant_fraction.tif.
+    - A busy line under Goal ('⏳ Running PPE… 45 %') on every tab, and a busy cursor over the panel, while PPE works or reads an image.
+    - The map redraws PPE's layers shortly after Run and Finalize, so the mask shows without zooming.
+    - Plant counter: the early-season note leads the Count tab; settings fold under 'Settings (optional)' (defaults suit most fields).
+    4.16.1:
     - Export no longer stops with "Finalized mask CRS or pixel grid does not match the source imagery" when the mask and image share the same pixel grid but GDAL words their CRS differently (CRS kept in a .aux.xml file, local/engineering or ESRI-style CRS). A mask on a different grid is resampled onto the image's grid when they overlap.
     - Each goal shows on the shared steps too: a 'Steps:' line under Goal, goal-specific titles on Run and Review, and the Finalize button says what comes next (e.g. 'Finalize mask, then count →'). Switching goal after Finalize goes straight to the new goal's own step.
     - Plant counter: Quick count (suggested threshold) on the Image tab runs PPE, finalizes the mask at PPE's suggested threshold and counts the plants in one click; Run and Review stay for checking the threshold first.

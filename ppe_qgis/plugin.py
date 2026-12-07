@@ -378,6 +378,23 @@ class PPEPlugin:
                 zoom_to_layer(self.iface, live, keep_view=keep_view)
 
         QTimer.singleShot(150, go)
+        self._refresh_map_later()
+
+    def _refresh_map_later(self):
+        """4.17.0: redraw PPE's layers shortly after they change, twice (QGIS can draw a new layer before its file
+        or overviews are complete, and then shows nothing until the map is moved)."""
+
+        def redraw():
+            try:
+                for layer in list(self.layers.values()):
+                    if layer is not None and layer.isValid():
+                        layer.triggerRepaint()
+                self.iface.mapCanvas().refreshAllLayers()
+            except (AttributeError, RuntimeError):
+                pass
+
+        QTimer.singleShot(400, redraw)
+        QTimer.singleShot(1500, redraw)
 
     def _restore_result(self, result):
         """4.14.1: show an earlier result of this image again (undo zones) without running PPE."""
@@ -529,6 +546,8 @@ class PPEPlugin:
             message = (
                 "AOI plot statistics export complete."
                 if result.get("aoi_csv")
+                else "The mask is on the other image: plant-only bands written."
+                if result.get("other_path")
                 else "Plant-only GeoTIFF export complete."
             )
             self._message(message, Qgis.MessageLevel.Success)
@@ -551,6 +570,7 @@ class PPEPlugin:
                 # colour) steps aside until a slider moves or a finding kind is ticked.
                 set_layer_visible(self.layers.get("votes"), False)
             self.dock.set_applied(result)
+            self._refresh_map_later()  # 4.17.0: the finalized mask shows at once, without zooming
             if self.dock.batch and self.dock.batch.get("open"):
                 self.dock.batch_mask_written(result)  # a batch image: stay where the user is
             else:

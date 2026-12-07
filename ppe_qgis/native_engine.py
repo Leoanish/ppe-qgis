@@ -5682,6 +5682,119 @@ class NativePPEEngine:
         gdal.RasterizeLayer(memory, [1], layer, burn_values=[1], options=["ALL_TOUCHED=TRUE"])
         return memory.GetRasterBand(1).ReadAsArray().astype(bool)
 
+    def mask_other_image(self, cfg):
+        """4.17.0: put the finalized mask on another image of the same field (e.g. a multispectral or thermal
+        flight) and write that image's bands with soil set to NoData.
+
+        The mask is resampled onto the other image's grid (reprojected when the CRS differs): nearest neighbour
+        when the other image is as fine or finer; when it is coarser, a pixel counts as plant when at least
+        cfg plant_share (default 0.5) of it is plant, and ppe_plant_fraction.tif holds that share (0-1) for
+        every pixel, which suits thermal images. Writes into cfg export_dir/<other image name>_plant_only/."""
+        started = time.time()
+        self.progress(2, "Opening the other image and the finalized mask")
+        other_path = cfg.get("other_path", "")
+        other = safe_gdal_open(other_path)
+        mask = safe_gdal_open(cfg.get("mask_path", ""))
+        if mask is None:
+            raise ValueError("The finalized plant mask is missing or unreadable.")
+        info = grid_match(mask, other)
+        if info["crs_note"]:
+            self.log_cb("Mask vs other image: " + info["crs_note"])
+        if not info["overlaps"]:
+            raise ValueError("The finalized mask does not cover the other image: choose an image of the same field.")
+        gt_m, gt_o = mask.GetGeoTransform(), other.GetGeoTransform()
+        coarser = abs(gt_o[1]) > abs(gt_m[1]) * 1.5
+        name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(other_path))[0]) or "image"
+        out_dir = os.path.join(os.path.abspath(os.path.expanduser(cfg["export_dir"])), name + "_plant_only")
+        os.makedirs(out_dir, exist_ok=True)
+        w, h = other.RasterXSize, other.RasterYSize
+        xs = [gt_o[0], gt_o[0] + gt_o[1] * w]
+        ys = [gt_o[3], gt_o[3] + gt_o[5] * h]
+        warp = dict(outputBounds=(min(xs), min(ys), max(xs), max(ys)), width=w, height=h, srcNodata=255,
+                    dstNodata=-1, outputType=gdal.GDT_Float32, multithread=True)
+        src_wkt, dst_wkt = mask.GetProjection(), other.GetProjection()
+        if src_wkt and dst_wkt and not same_crs(src_wkt, dst_wkt):
+            warp.update(srcSRS=src_wkt, dstSRS=dst_wkt)
+        elif dst_wkt or src_wkt:
+            warp.update(srcSRS=dst_wkt or src_wkt, dstSRS=dst_wkt or src_wkt)
+        self.progress(10, "Putting the mask on the other image's pixels")
+        share = float(cfg.get("plant_share", 0.5))
+        fraction_path = ""
+        tmp = "/vsimem/ppe_other_mask_{}.tif".format(id(self))
+        if coarser:
+            fraction_path = os.path.join(out_dir, "ppe_plant_fraction.tif")
+            frac = gdal.Warp(fraction_path, mask, format="GTiff", resampleAlg="average",
+                             creationOptions=FAST_TIFF, **warp)
+            frac.GetRasterBand(1).SetDescription("plant fraction (0-1)")
+            frac = None
+            src = safe_gdal_open(fraction_path)
+        else:
+            src = gdal.Warp(tmp, mask, format="GTiff", resampleAlg="near", **warp)
+        if src is None:
+            raise ValueError("The mask could not be put on the other image's grid.")
+        mask_out = os.path.join(out_dir, "ppe_plant_mask.tif")
+        driver = gdal.GetDriverByName("GTiff")
+        m_ds = driver.Create(mask_out, w, h, 1, gdal.GDT_Byte, options=FAST_TIFF)
+        m_ds.SetGeoTransform(gt_o)
+        m_ds.SetProjection(dst_wkt)
+        m_ds.GetRasterBand(1).SetNoDataValue(255)
+        bands = []
+        for b in range(1, other.RasterCount + 1):
+            band = other.GetRasterBand(b)
+            label = band.GetDescription() or "band_{:02d}".format(b)
+            path = os.path.join(out_dir, "{}_plant_only.tif".format(self._safe_filename(label)))
+            ds = driver.Create(path, w, h, 1, gdal.GDT_Float32, options=FAST_TIFF)
+            ds.SetGeoTransform(gt_o)
+            ds.SetProjection(dst_wkt)
+            ds.GetRasterBand(1).SetNoDataValue(NODATA)
+            ds.GetRasterBand(1).SetDescription(label)
+            bands.append((band, ds, path))
+        plant_px = valid_px = 0
+        step = 256
+        for y in range(0, h, step):
+            n = min(step, h - y)
+            v = src.GetRasterBand(1).ReadAsArray(0, y, w, n).astype(np.float32)
+            valid = v >= 0
+            plant = valid & ((v >= share) if coarser else (v == 1))
+            m_ds.GetRasterBand(1).WriteArray(np.where(valid, plant.astype(np.uint8), 255).astype(np.uint8), 0, y)
+            plant_px += int(plant.sum())
+            valid_px += int(valid.sum())
+            for band, ds, _p in bands:
+                values = band.ReadAsArray(0, y, w, n).astype(np.float32)
+                nd = band.GetNoDataValue()
+                good = plant & np.isfinite(values)
+                if nd is not None:
+                    good &= values != nd
+                ds.GetRasterBand(1).WriteArray(np.where(good, values, NODATA).astype(np.float32), 0, y)
+            self.progress(10 + int(85 * min(h, y + n) / h), "Writing plant-only bands of the other image")
+        for _b, ds, _p in bands:
+            ds.FlushCache()
+        m_ds = None
+        bands_out = [p for _b, _d, p in bands]
+        bands = None
+        src = None
+        if not coarser:
+            gdal.Unlink(tmp)
+        result = {
+            "other_path": other_path,
+            "export_dir": out_dir,
+            "mask_path": mask_out,
+            "fraction_path": fraction_path,
+            "bands": bands_out,
+            "plant_pct": 100.0 * plant_px / valid_px if valid_px else 0.0,
+            "resampled": "plant where at least {:.0%} of the pixel is plant".format(share) if coarser else "nearest",
+            "elapsed_seconds": time.time() - started,
+        }
+        with open(os.path.join(out_dir, "ppe_other_image.json"), "w", encoding="utf-8") as handle:
+            json.dump(dict(result, source_mask=cfg.get("mask_path")), handle, indent=2)
+        self.log_cb(
+            "Mask on {}: {} bands written, {:.1f} % plant ({}), in {}.".format(
+                os.path.basename(other_path), len(bands_out), result["plant_pct"], result["resampled"], out_dir
+            )
+        )
+        self.progress(100, "Plant-only bands of the other image written")
+        return result
+
     def export_aoi_statistics(self, cfg):
         """Canopy cover and statistics of the plant pixels in each plot polygon, without resampling.
 

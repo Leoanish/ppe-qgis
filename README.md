@@ -17,6 +17,8 @@ PPE separates plant pixels from soil in drone orthomosaics, with no training dat
 
 The full guide with screenshots starts at [1. Install](#1-install).
 
+**New in 4.17.0:** Review uses one way at a time (One threshold, Zones or Crops); with zones the main slider folds away, and One threshold points to *Try zones* when one slider is not right everywhere. *Check with your own labels* is gone. The Export tab can put the finalized mask on **another image of the same field** (e.g. multispectral or thermal; coarser images also get a plant-fraction raster). A busy line shows while PPE works, the mask appears on the map without zooming, and the Plant counter is simpler (settings folded, early-season note first).
+
 **New in 4.16.1:** export works when the finalized mask and the image share a pixel grid but GDAL words their CRS differently (for example a CRS kept in a `.aux.xml` file, or a local or ESRI-style CRS); this used to stop the export with *Finalized mask CRS or pixel grid does not match the source imagery*. Each goal now shows on the shared steps too (a *Steps* line under Goal, its own Run and Review titles, and *Finalize mask, then count →* for the counter); the counter's Image tab has **Quick count**, which runs, finalizes at the suggested threshold and counts in one click. Images with a local (Pix4D) coordinate system open without QGIS's *No transform is available* message, and when their numbers look like UTM, tab 1 offers *Use this zone* so every output gets a real CRS (the original file is not changed). **Save diagnostic log…** (Run and Export tabs, and in every error message) saves one text file with the versions, image and mask details, settings, recent errors and processing logs: send it to the author when something goes wrong.
 
 **New in 4.16.0:** a cleaner Review tab: *Finalize mask* stays at the bottom of the panel, each zone slider shows its colour on the map (and zones no longer show Redraw or ✕), *Check with your own labels* is folded until you open it, and a clicked slider can be nudged with the arrow keys (0.01) or Page Up / Page Down (0.05). The README starts with this Quick start.
@@ -183,7 +185,7 @@ Only the threshold differs between areas; the vote itself is the same, so a crop
 
 ### Zones (4.14) and the 4.15 zone tools
 
-For a whole field where some parts are pale and others green, tick **Use zones** on the Review tab's *Zonal thresholds* card and click **Make 4 zones**. PPE splits the field into areas that look alike (palest to greenest, plus bare ground) and gives each its own slider under *Crops in this image*.
+For a whole field where some parts are pale and others green, open the Review tab's **Zones** sub-tab, set the number of zones and click **Make 4 zones** (One threshold points there with *Try zones →*). PPE splits the field into areas that look alike (palest to greenest, plus bare ground) and gives each its own slider under *Zone sliders*. Only one way is used at a time: while zones set the mask the One threshold slider folds away, and drawn crops are replaced. To change zones, move a zone's slider, use *Click to fix*, or set another number and press **Remake**; **↺ Back to one threshold** undoes them at once.
 
 - **Suggested start per zone.** Each zone's slider starts at the steadiest setting for that zone: where its mask changes least when the slider moves 0.05 either way. **↺** goes back to it. It needs no NIR band, so it works for camera RGB images too.
 - **One line per zone** under its slider: how much of the field it covers, how much of it is plant now, and PPE's suggestion.
@@ -192,9 +194,9 @@ For a whole field where some parts are pale and others green, tick **Use zones**
 - **Click to fix.** Click a spot on the map that PPE got wrong: left click = plant, right click = soil. PPE moves only that zone's slider, just enough, and says how much the zone's plant cover changed. Without zones it moves the main slider.
 - **Save zones… / Load zones…** keep the number of zones and every slider in a small JSON file, to start the next flight over the same field from them.
 
-### Check with your own labels (4.15)
+### Use the mask on another image (4.17)
 
-To judge a mask with numbers rather than by eye: **Make 100 points** scatters points evenly over the zones (or the image) and opens them for editing as *PPE · Points to label* (white until labelled, then green or orange). Type `plant` or `soil` in each point's *label* field and save. **Score my labels** shows how many points agree with the mask, zone by zone, how many of your plants PPE found, and which slider value your labels favour; **Use the sliders your labels favour** sets them. The points are saved as `ppe_check_points.gpkg` in the image's output folder, so labelling can be spread over several sessions.
+On the Export tab, *Use this mask on another image* takes another image of the same field (another sensor or flight, e.g. multispectral or thermal), puts the finalized mask on that image's own pixels and writes its bands with soil set to NoData, in `<export folder>/<image>_plant_only/`. When the other image is finer or as fine, each pixel takes the nearest mask pixel; when it is coarser, a pixel is plant when at least half of it is plant, and `ppe_plant_fraction.tif` holds each pixel's plant share (0–1). Both images must be georeferenced to the same place.
 
 ## 7. What PPE found: tassels, leaf edges, shade, dry leaves, sparse spots, weeds
 
