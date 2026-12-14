@@ -21,7 +21,7 @@ changelog=4.17.0:
     - One threshold suggests 'Try zones →' when one slider is not right everywhere. Zones: no separate 'Use zones' tick; set the number and press Make/Remake zones; shorter help under ⓘ.
     - 'Check with your own labels' is removed from the panel.
     - Export: 'Use this mask on another image' puts the finalized mask on another image of the same field (another sensor or flight) and writes its bands with soil set to NoData; coarser images (e.g. thermal) also get ppe_plant_fraction.tif.
-    - A busy line under Goal ('⏳ Running PPE… 45 %') on every tab, and a busy cursor over the panel, while PPE works or reads an image.
+    - A busy line under Goal ('⏳ Running PPE…' with the share done) on every tab, and a busy cursor over the panel, while PPE works or reads an image.
     - The map redraws PPE's layers shortly after Run and Finalize, so the mask shows without zooming.
     - Plant counter: the early-season note leads the Count tab; settings fold under 'Settings (optional)' (defaults suit most fields).
     4.16.1:
