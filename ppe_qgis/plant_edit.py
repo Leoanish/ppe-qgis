@@ -422,7 +422,7 @@ class LabelEditTool(PlantEditTool):
                     res, _same = piece(x, y, back, [])
                     if res and res.get("state"):
                         self.piece_switched(res)
-                except Exception:  # nosec B110 - the labels are restored below in any case
+                except Exception:  # the labels are restored below in any case
                     _LOG_UNDO.debug("piece undo failed", exc_info=True)
             prov.changeAttributeValues(
                 {fid: {fields.indexOf("label"): o[0], fields.indexOf("status"): o[1]} for fid, o in undo}

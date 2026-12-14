@@ -7020,8 +7020,8 @@ class PPEDockWidget(QDockWidget):
                 "Plant Pixel Extractor", "Diagnostic log saved: {}".format(path), level=Qgis.MessageLevel.Success,
                 duration=8
             )
-        except Exception:
-            pass
+        except (ImportError, AttributeError, RuntimeError) as err:  # no QGIS message bar: the log line is enough
+            self.append_log("(Message bar not available: {})".format(err))
         return path
 
     def closeEvent(self, event):
