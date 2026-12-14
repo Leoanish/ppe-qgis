@@ -19,6 +19,7 @@ ACTION_NAMES = {
     "preview": "Opening the image",
     "batch_run": "Batch run",
     "batch_finalize": "Finalizing the batch",
+    "export_other": "Masking the other image",
 }
 
 
@@ -102,6 +103,8 @@ class _Worker(QObject):
                     "labels_buffers": label_points.rebuild_buffers,
                 }[action]
                 result = fn(self.config, self._progress, self.log.emit, lambda: self.cancelled)
+            elif action == "export_other":
+                result = engine.mask_other_image(self.config)
             elif str(action).startswith("export"):
                 result = engine.export_plant_only(self.config)
             else:

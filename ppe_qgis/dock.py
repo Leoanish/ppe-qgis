@@ -77,6 +77,7 @@ from .native_engine import (
     ZONE_BLEND_M,
 )
 from .version import PLUGIN_VERSION
+from . import diagnostics
 
 _LOG = logging.getLogger(__name__)  # errors PPE deliberately ignores are kept here (debug level)
 
@@ -423,6 +424,24 @@ class PPEDockWidget(QDockWidget):
         self.help_button.clicked.connect(self._open_help)
         goal_row.addWidget(self.help_button)
         header_layout.addLayout(goal_row)
+        # 4.16.1: the steps of the chosen goal, so a goal change is seen on every tab
+        self.goal_steps = QLabel("")
+        self.goal_steps.setObjectName("ppeSubtitle")
+        self.goal_steps.setWordWrap(True)
+        self.goal_steps.setMinimumWidth(1)
+        header_layout.addWidget(self.goal_steps)
+        # 4.17.0: a busy line, seen on every tab while PPE works
+        self.busy_label = QLabel("")
+        self.busy_label.setObjectName("ppeBusy")
+        self.busy_label.setWordWrap(True)
+        self.busy_label.setMinimumWidth(1)
+        self.busy_label.setVisible(False)
+        header_layout.addWidget(self.busy_label)
+        self._busy_dots = 0
+        self._busy_text = ""
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(450)
+        self._busy_timer.timeout.connect(self._busy_tick)
         root.addWidget(header)
 
         self.tabs = QTabWidget()
@@ -756,6 +775,7 @@ class PPEDockWidget(QDockWidget):
         self.preview_status.setWordWrap(True)
         self.preview_status.setObjectName("ppeHint")
         options_form.addRow(self.preview_status)
+        options_form.addRow(self._crs_fix_box())
         self.ortho_type = QComboBox()
         self.ortho_type.addItem("Auto-detect", "auto")
         self.ortho_type.addItem("RGB", "rgb")
@@ -835,6 +855,15 @@ class PPEDockWidget(QDockWidget):
         image_actions.addWidget(self.quick_run_button, 2)
         image_actions.addWidget(self.continue_button, 1)
         layout.addLayout(image_actions)
+        # 4.16.1: the quick counter: run, finalize at PPE's suggested threshold and count, in one click
+        self.count_now_button = QPushButton("⚡  Quick count: run, finalize and count")
+        self.count_now_button.setProperty("secondary", True)
+        self.count_now_button.setToolTip(
+            "Runs PPE, finalizes the mask at PPE's suggested threshold and counts the plants, in one go. "
+            "To check the threshold first, use Run PPE now and the Review tab instead."
+        )
+        self.count_now_button.setVisible(False)
+        layout.addWidget(self.count_now_button)
         layout.addStretch()
         return self._scroll_tab(page)
 
@@ -843,6 +872,9 @@ class PPEDockWidget(QDockWidget):
 
         title = QLabel("Find the plants")
         title.setObjectName("sectionTitle")
+        self.run_title = title
+        title.setWordWrap(True)  # goal titles differ in length (4.16.1)
+        title.setMinimumWidth(1)
         detail = QLabel(
             "Press Run PPE. PPE finds plant and soil in the whole image on its own, with nothing to set, and gives "
             "every pixel a plant vote from 0 (soil) to 1 (plant). You choose the final mask in the next step."
@@ -927,6 +959,7 @@ class PPEDockWidget(QDockWidget):
         self.log_view.setPlaceholderText("Processing details will appear here.")
         self.log_view.setMinimumHeight(200)
         layout.addWidget(self._collapsible("Processing log", self.log_view))
+        layout.addWidget(self._diagnostic_button())
         self.review_button = QPushButton("Review the mask  →")
         self.review_button.setProperty("secondary", True)
         self.review_button.setEnabled(False)
@@ -939,9 +972,13 @@ class PPEDockWidget(QDockWidget):
 
         title = QLabel("Review plant mask")
         title.setObjectName("sectionTitle")
+        self.review_title = title
+        title.setWordWrap(True)
+        title.setMinimumWidth(1)
         help_text = QLabel(
             "Move the slider to preview the mask on the map. Nothing is written until you finalize the mask."
         )
+        self.review_hint = help_text
         help_text.setWordWrap(True)
         help_text.setObjectName("ppeHint")
         layout.addWidget(title)
@@ -1025,6 +1062,31 @@ class PPEDockWidget(QDockWidget):
         outer = layout
         layout = one
 
+        # 4.17.0: while zones set the mask, the one slider folds away (a note says so, with the way back)
+        self.one_folded = QFrame()
+        self.one_folded.setObjectName("accentBox")
+        folded = QVBoxLayout(self.one_folded)
+        folded.setContentsMargins(12, 8, 12, 8)
+        folded.setSpacing(6)
+        self.one_folded_text = QLabel("")
+        self.one_folded_text.setObjectName("accentText")
+        self.one_folded_text.setWordWrap(True)
+        self.one_folded_text.setMinimumWidth(1)
+        folded.addWidget(self.one_folded_text)
+        self.one_back_button = QPushButton("↺ Back to one threshold")
+        self.one_back_button.setProperty("secondary", True)
+        self.one_back_button.clicked.connect(self._back_to_one_threshold)
+        folded.addWidget(self.one_back_button)
+        self.one_folded.setVisible(False)
+        layout.addWidget(self.one_folded)
+        slider_box = QWidget()
+        self.one_slider_box = slider_box
+        one_outer = layout
+        layout = QVBoxLayout(slider_box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        one_outer.addWidget(slider_box)
+
         self.threshold_slider = QSlider(Qt.Orientation.Horizontal)
         self.threshold_slider.setRange(15, 95)
         self.threshold_slider.setSingleStep(1)
@@ -1059,6 +1121,26 @@ class PPEDockWidget(QDockWidget):
         self.curve_button.setProperty("secondary", True)
         self.curve_button.setEnabled(False)
         layout.addWidget(self.curve_button)
+        # 4.17.0: one slider struggling? point to Zones
+        tip = QFrame()
+        tip.setObjectName("noteBox")
+        tip_row = QHBoxLayout(tip)
+        tip_row.setContentsMargins(10, 6, 10, 6)
+        tip_row.setSpacing(8)
+        tip_text = QLabel(
+            "One slider not right everywhere, e.g. pale plots next to green ones?"
+        )
+        tip_text.setWordWrap(True)
+        tip_text.setMinimumWidth(1)
+        tip_text.setObjectName("ppeHint")
+        self.try_zones_button = QPushButton("Try zones  →")
+        self.try_zones_button.setProperty("secondary", True)
+        self.try_zones_button.clicked.connect(lambda: self.review_bar.setCurrentIndex(1))
+        tip_row.addWidget(tip_text, 1)
+        tip_row.addWidget(self.try_zones_button)
+        self.zones_tip = tip
+        layout.addWidget(tip)
+        layout = one_outer
 
         layout.addWidget(self._pale_card())
 
@@ -1074,12 +1156,21 @@ class PPEDockWidget(QDockWidget):
         self.crops_layout.setContentsMargins(0, 0, 0, 0)
         self.crops_layout.setSpacing(10)
         self.crops_card = self._crops_box()
-        self.crops_moved_note = QLabel(
-            "Zones are on, so their sliders are on the Zones tab. To draw your own crop areas instead, click Back to"
-            " one threshold there first."
-        )
-        self.crops_moved_note.setWordWrap(True)
-        self.crops_moved_note.setObjectName("ppeHint")
+        self.crops_moved_note = QFrame()
+        self.crops_moved_note.setObjectName("accentBox")
+        moved = QVBoxLayout(self.crops_moved_note)
+        moved.setContentsMargins(12, 8, 12, 8)
+        moved.setSpacing(6)
+        moved_text = QLabel("Zones are setting the mask now. Only one way is used at a time: to draw your own crop"
+                            " areas, the zones are removed first.")
+        moved_text.setObjectName("accentText")
+        moved_text.setWordWrap(True)
+        moved_text.setMinimumWidth(1)
+        moved.addWidget(moved_text)
+        self.crops_instead_button = QPushButton("Remove the zones and draw crops")
+        self.crops_instead_button.setProperty("secondary", True)
+        self.crops_instead_button.clicked.connect(self._back_to_one_threshold)
+        moved.addWidget(self.crops_instead_button)
         self.crops_moved_note.setVisible(False)
         self.crops_layout.addWidget(self.crops_moved_note)
         self.crops_layout.addWidget(self.crops_card)
@@ -1089,7 +1180,10 @@ class PPEDockWidget(QDockWidget):
         self._review_page(0)
 
         layout = outer
-        layout.addWidget(self._check_box())
+        # 4.17.0: 'Check with your own labels' is no longer shown (Anish: not clear, remove); the code stays
+        self.check_frame = self._check_box()
+        self.check_frame.setVisible(False)
+        layout.addWidget(self.check_frame)
 
         self.applied_status = QLabel("Run PPE first; the mask can then be reviewed here.")
         layout.addWidget(self._note(self.applied_status))
@@ -1155,8 +1249,54 @@ class PPEDockWidget(QDockWidget):
         layout.addWidget(self.export_progress)
         self.export_status = QLabel("Finalize the mask on tab 3 before exporting.")
         layout.addWidget(self._note(self.export_status))
+        layout.addWidget(self._other_image_card())
+        layout.addWidget(self._diagnostic_button())
         layout.addStretch()
         return self._scroll_tab(page)
+
+    def _other_image_card(self):
+        """4.17.0: use the finalized mask on another image of the same field (another sensor or flight)."""
+        card, body = self._card("Use this mask on another image")
+        column = QVBoxLayout(body)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(6)
+        hint = QLabel(
+            "Choose another image of the same field, e.g. a multispectral or thermal flight, and PPE writes its bands "
+            "with soil set to NoData, using this mask. "
+            "The mask is put on that image's own pixels: when the other image is coarser, a pixel counts as plant "
+            "when at least half of it is plant, and ppe_plant_fraction.tif keeps each pixel's plant share. "
+            "Both images must be georeferenced to the same place (check that they overlap on the map)."
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("ppeHint")
+        column.addWidget(hint)
+        self.other_path = QLineEdit()
+        self.other_path.setPlaceholderText("Other image of the same field (.tif)")
+        column.addWidget(self._path_row(self.other_path))
+        self.other_button = QPushButton("Mask the other image")
+        self.other_button.setProperty("secondary", True)
+        self.other_button.setEnabled(False)
+        self.other_button.clicked.connect(self._emit_other)
+        column.addWidget(self.other_button)
+        self.other_status = QLabel("Finalize the mask first.")
+        self.other_status.setWordWrap(True)
+        self.other_status.setObjectName("ppeHint")
+        column.addWidget(self.other_status)
+        return card
+
+    def _emit_other(self):
+        other = self.other_path.text().strip()
+        mask = (self.result or {}).get("mask_path")
+        if not mask:
+            QMessageBox.warning(self, "PPE export", "Finalize the mask on tab 3 first.")
+            return
+        if not other or not os.path.isfile(other):
+            QMessageBox.warning(self, "PPE export", "Choose the other image first.")
+            return
+        config = self.build_config("export_other")
+        config.update(other_path=other, mask_path=mask, export_dir=config.get("export_dir") or config["output_dir"])
+        self.other_status.setText("Working…")
+        self.export_requested.emit(config)
 
     def _aoi_export_tab(self):
         page, layout = self._page()
@@ -1441,8 +1581,11 @@ class PPEDockWidget(QDockWidget):
         elif current is not None:
             self.tabs.setCurrentIndex(3)  # was on the old goal's own step: go to this goal's
         self._goal = goal
+        self._goal_texts(goal)
         if hasattr(self, "quick_run_button"):  # Create labels has its own one-click step
             self.quick_run_button.setVisible("run" in self.GOAL_TABS[goal])
+        if hasattr(self, "count_now_button"):
+            self.count_now_button.setVisible(goal == "count")
         index = self.goal.findData(goal)
         if index >= 0 and self.goal.currentIndex() != index:
             self.goal.blockSignals(True)
@@ -1461,6 +1604,15 @@ class PPEDockWidget(QDockWidget):
         "training": "13-goal-training-data-tiles-and-labels-for-a-model",
         "labels": "14-goal-create-labels-plant-and-soil-points-for-your-own-model",
     }
+
+    def _quick_count(self):
+        """Run → Finalize (suggested threshold) → Count; the plugin starts each step when the last one ends."""
+        if not self.generate_button.isEnabled():
+            return
+        self.chain = ["apply", "count"]
+        self._quick_run()
+        if not getattr(self, "_busy", False):
+            self.chain = []  # the run did not start (a message said why)
 
     def _quick_run(self):
         if not self.generate_button.isEnabled():
@@ -1483,9 +1635,54 @@ class PPEDockWidget(QDockWidget):
         index = self.tabs.indexOf(widget) if widget is not None else -1
         return index + 1 if index >= 0 else None
 
+    # 4.16.1: tabs 1-3 are shared, but their titles and the Finalize button say what the goal is for
+    GOAL_TEXTS = {
+        "mask": (
+            "Find the plants",
+            "Review plant mask",
+            "Move the slider to preview the mask on the map. Nothing is written until you finalize the mask.",
+            "Finalize mask",
+        ),
+        "count": (
+            "Find the plants to count",
+            "Review the mask to count from",
+            "Move the slider until every crop plant is in the mask. Plants are counted from the finalized mask on"
+            " tab 4 (Count).",
+            "Finalize mask, then count  →",
+        ),
+        "training": (
+            "Find the plants for training",
+            "Review the mask for training",
+            "Move the slider to preview the mask on the map. Training tiles on tab 4 take their labels from it.",
+            "Finalize mask, then make tiles  →",
+        ),
+    }
+
+    def _goal_texts(self, goal):
+        if not hasattr(self, "goal_steps"):
+            return
+        names = [self._pages[k][1] for k in self.GOAL_TABS.get(goal, ())]
+        self.goal_steps.setText("Steps: " + "  →  ".join(names))
+        texts = self.GOAL_TEXTS.get(goal)
+        if texts is None:
+            return
+        for attr, text in zip(("run_title", "review_title", "review_hint", "apply_button"), texts):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                widget.setText(text)
+
     def _goal_changed(self):
         old = getattr(self, "_goal", None)
+        on_shared_step = self.tabs.currentIndex() < 3
         self._apply_goal(self.goal.currentData())
+        if (
+            old != self._goal
+            and on_shared_step
+            and self._goal != "labels"
+            and (self.result or {}).get("mask_path")
+            and self.tabs.count() > 3
+        ):
+            self.tabs.setCurrentIndex(3)  # the mask is finalized: go straight to the new goal's own step
         self.settings.setValue("ppe_qgis/goal", self._goal)
         self._refresh_goal_buttons()
         if old != self._goal:
@@ -1508,24 +1705,28 @@ class PPEDockWidget(QDockWidget):
         title = QLabel("Count plants")
         title.setObjectName("sectionTitle")
         stage = QLabel(
-            "⚠  For the early season only: count before the leaves of neighbouring plants touch or overlap. Plants"
-            " whose canopies overlap merge into one patch and are counted as one, so later in the season the count is"
-            " too low."
+            "🌱  Early season only: count while plants stand apart, before the leaves of neighbouring plants touch."
+            " Plants that overlap merge into one patch and are counted as one, so later in the season counts are too"
+            " low."
         )
         stage.setWordWrap(True)
         stage.setObjectName("stageWarning")
         hint = QLabel(
-            "Each plant in the finalized mask gets one point. Leaves of one plant that show as separate pieces are"
-            " joined. A patch much bigger than a typical plant is flagged 'check' (orange). With crop rows, PPE splits"
-            " it by the plant spacing in the row (green with an orange ring); otherwise it counts as one and ✂ Split"
-            " below turns it into as many plants as you see."
+            "Press Count plants: each plant in the finalized mask gets one point on the map. "
+            "PPE joins leaves of one plant, finds the crop rows and the plant spacing itself, splits patches of "
+            "touching plants by that spacing, and marks plants between the rows as possible weeds (grey, not counted). "
+            "Orange points are patches to check. Fix anything on the map with the tools below. "
+            "The settings below suit most fields; open them only to change the smallest plant, the area or plots."
         )
         hint.setWordWrap(True)
         hint.setObjectName("ppeHint")
         layout.addWidget(title)
         layout.addWidget(stage)
         layout.addWidget(hint)
-        card, body = self._card("Settings")
+        body = QWidget()  # 4.17.0: the settings fold away; the defaults suit most early-season fields
+        body.setObjectName("cardBody")
+        card = self._collapsible("Settings (optional)", body)
+        self.count_settings = card
         form = self._form(body)
         self.count_min = self._plain_spin(QDoubleSpinBox())
         self.count_min.setRange(0.01, 10000)
@@ -1608,7 +1809,6 @@ class PPEDockWidget(QDockWidget):
         self.count_plot_id = QLineEdit()
         self.count_plot_id.setPlaceholderText("Attribute with the plot ID (empty: feature ID)")
         form.addRow("Plot identifier", self.count_plot_id)
-        layout.addWidget(card)
         row = QHBoxLayout()
         row.setSpacing(6)
         self.count_button = QPushButton("Count plants")
@@ -1710,6 +1910,7 @@ class PPEDockWidget(QDockWidget):
         fb.addWidget(self.crop_mask_status)
         self.crop_mask_button.clicked.connect(self._crop_only_mask)
         layout.addWidget(fix)
+        layout.addWidget(card)
         self.plant_add_button.clicked.connect(lambda: self._plant_edit("add"))
         self.plant_remove_button.clicked.connect(lambda: self._plant_edit("remove"))
         self.plant_switch_button.clicked.connect(lambda: self._plant_edit("switch"))
@@ -3463,6 +3664,7 @@ class PPEDockWidget(QDockWidget):
         )
         self.review_button.clicked.connect(lambda: self.show_tab("review"))
         self.quick_run_button.clicked.connect(self._quick_run)
+        self.count_now_button.clicked.connect(self._quick_count)
         self.goal.currentIndexChanged.connect(self._goal_changed)
         self.generate_button.clicked.connect(self._emit_generate)
         self.cancel_button.clicked.connect(self.cancel_requested)
@@ -3875,6 +4077,7 @@ class PPEDockWidget(QDockWidget):
             self.export_vis_button,
             self.export_all_button,
             self.aoi_export_button,
+            self.other_button,
         ):
             button.setEnabled(False)
         self.progress.setValue(0)
@@ -3888,6 +4091,7 @@ class PPEDockWidget(QDockWidget):
         self.run_summary.setText("No mask generated yet.")
         self.applied_status.setText("Run PPE first; the mask can then be reviewed here.")
         self.export_status.setText("Finalize the mask on tab 3 before exporting.")
+        self.other_status.setText("Finalize the mask first.")
         self.aoi_status.setText("Finalize the mask on tab 3 before exporting plot statistics.")
         self.aoi_path.clear()
         self._clear_plots("Choose the plot file: the plots appear on the map with their IDs so you can check them.")
@@ -3951,9 +4155,140 @@ class PPEDockWidget(QDockWidget):
         self._preview_key = key
         config["preview_key"] = key
         self.preview_status.setText("Reading the image…")
+        if not self._busy:
+            self.show_busy("preview")
         self.preview_requested.emit(config)
 
+    # ---- 4.16.1: images with a local (Pix4D) coordinate system ---------------------------------------
+    def _crs_fix_box(self):
+        box = QWidget()
+        column = QVBoxLayout(box)
+        column.setContentsMargins(0, 4, 0, 0)
+        column.setSpacing(4)
+        self.crs_note = QLabel("")
+        self.crs_note.setWordWrap(True)
+        self.crs_note.setMinimumWidth(1)
+        column.addWidget(self._note(self.crs_note))
+        self.crs_zone = QComboBox()
+        for hemi, base in (("N", 32600), ("S", 32700)):
+            for zone in range(1, 61):
+                self.crs_zone.addItem("WGS 84 / UTM zone {}{}".format(zone, hemi), base + zone)
+        last = int(self.settings.value("ppe_qgis/utm_epsg", 32617) or 32617)
+        self.crs_zone.setCurrentIndex(max(0, self.crs_zone.findData(last)))
+        self.crs_zone.setToolTip("The UTM zone the field lies in (most of Georgia, USA: 17N; west Georgia: 16N).")
+        self.crs_use = QPushButton("Use this zone")
+        self.crs_use.setProperty("secondary", True)
+        self.crs_undo = QPushButton("Back to the file's own system")
+        self.crs_undo.setProperty("secondary", True)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(self.crs_zone, 1)
+        row.addWidget(self.crs_use)
+        column.addLayout(row)
+        column.addWidget(self.crs_undo)
+        self.crs_use.clicked.connect(self._use_utm_zone)
+        self.crs_undo.clicked.connect(self._undo_utm_zone)
+        self.crs_box = box
+        box.setVisible(False)
+        return box
+
+    def _georefs(self):
+        try:
+            return json.loads(self.settings.value("ppe_qgis/georef", "{}") or "{}")
+        except Exception:
+            return {}
+
+    def _georef_for(self, path):
+        entry = self._georefs().get(os.path.abspath(path)) if path else None
+        if entry and os.path.isfile(entry.get("vrt", "")) and os.path.isfile(path):
+            return entry
+        return None
+
+    @staticmethod
+    def local_crs_info(path):
+        """(is_local, looks_like_utm) for a raster: a local/engineering CRS has no datum, so it cannot be placed on
+        the earth; UTM-like numbers (easting 100-900 km, northing 0-10 000 km) suggest it is UTM without the label."""
+        try:
+            ds = gdal.Open(path)
+        except Exception:
+            return False, False
+        if ds is None:
+            return False, False
+        wkt = ds.GetProjection() or ""
+        upper = wkt.lstrip().upper()
+        is_local = upper.startswith(("ENGCRS", "ENGINEERINGCRS", "LOCAL_CS", "LOCALCS"))
+        gt = ds.GetGeoTransform()
+        x, y = gt[0] + gt[1] * ds.RasterXSize / 2.0, gt[3] + gt[5] * ds.RasterYSize / 2.0
+        return is_local, (100000 <= x <= 900000 and 0 <= y <= 10000000)
+
+    def _show_crs_fix(self):
+        path = self.stacked_path.text().strip() if self.source_mode.currentData() == "stacked" else ""
+        is_local, utm_like = self.local_crs_info(path) if path and os.path.isfile(path) else (False, False)
+        georef = self._georef_for(path) if path else None
+        self.crs_box.setVisible(bool(is_local or georef))
+        if not (is_local or georef):
+            return
+        if georef:
+            index = self.crs_zone.findData(int(georef["epsg"]))
+            self.crs_note.setText(
+                "Read as {} (EPSG:{}). The original file is not changed; masks and exports get this coordinate "
+                "system, so they line up with basemaps and plot files.".format(
+                    self.crs_zone.itemText(index) if index >= 0 else "UTM", georef["epsg"]
+                )
+            )
+        else:
+            self.crs_note.setText(
+                "This image has no real coordinate system (a local one, as Pix4D writes), so QGIS cannot place it on"
+                " the earth or line it up with basemaps and plot files."
+                + (
+                    " Its coordinates look like UTM metres: choose the UTM zone it was flown in."
+                    if utm_like
+                    else " Its coordinates do not look like UTM; assign the right system in QGIS (Raster > Projections"
+                    " > Assign Projection) if you know it."
+                )
+            )
+        for w in (self.crs_zone, self.crs_use):
+            w.setVisible(not georef and utm_like)
+        self.crs_undo.setVisible(bool(georef))
+
+    def _use_utm_zone(self):
+        path = self.stacked_path.text().strip()
+        if not path or not os.path.isfile(path):
+            return
+        epsg = int(self.crs_zone.currentData())
+        folder = self.work_path.text().strip() or self.output_path.text().strip() or os.path.dirname(path)
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(path))[0])
+        vrt = os.path.join(folder, "ppe_georef", "{}_epsg{}.vrt".format(stem, epsg))
+        try:
+            os.makedirs(os.path.dirname(vrt), exist_ok=True)
+            out = gdal.Translate(vrt, path, format="VRT", outputSRS="EPSG:{}".format(epsg))
+            if out is None:
+                raise RuntimeError("GDAL could not write {}".format(vrt))
+            out = None
+        except Exception as err:
+            QMessageBox.warning(self, "Plant Pixel Extractor", "The UTM zone could not be used: {}".format(err))
+            return
+        georefs = self._georefs()
+        georefs[os.path.abspath(path)] = {"vrt": vrt, "epsg": epsg}
+        self.settings.setValue("ppe_qgis/georef", json.dumps(georefs))
+        self.settings.setValue("ppe_qgis/utm_epsg", epsg)
+        self.append_log("Coordinate system: {} read as EPSG:{} (through {}).".format(path, epsg, vrt))
+        self._show_crs_fix()
+        self._request_preview()
+
+    def _undo_utm_zone(self):
+        path = self.stacked_path.text().strip()
+        georefs = self._georefs()
+        georefs.pop(os.path.abspath(path), None)
+        self.settings.setValue("ppe_qgis/georef", json.dumps(georefs))
+        self._show_crs_fix()
+        self._request_preview()
+
     def set_preview(self, result):
+        if not self._busy:
+            self.show_busy("preview", False)
+        if hasattr(self, "crs_box"):
+            self._show_crs_fix()
         sources = [p for p in result.get("rgb_sources") or [] if p] or [result.get("rgb_path")]
         self._image_grid_path = sources[0] if sources and sources[0] else None
         if self.aoi_path.text().strip():
@@ -3967,6 +4302,8 @@ class PPEDockWidget(QDockWidget):
         self.preview_status.setText("On the map now: {}.{}\nBands found: {}.".format(mode, hint, found))
 
     def set_preview_failed(self, message):
+        if not self._busy:
+            self.show_busy("preview", False)
         self._preview_key = None
         self.preview_status.setText("The image could not be shown yet: {}".format(message))
 
@@ -4141,6 +4478,11 @@ class PPEDockWidget(QDockWidget):
         # 4.6.6: each image gets its own folder in the output folder (as a batch image does), so two
         # images never overwrite each other's mask, count or labels. The batch keeps its own layout.
         name = self.image_name()
+        georef = self._georef_for(config["stacked_path"]) if mode == "stacked" else None
+        if georef:  # 4.16.1: a local-CRS image read through a VRT with the UTM zone the user chose
+            config["georef_from"] = config["stacked_path"]
+            config["assigned_crs"] = "EPSG:{}".format(georef["epsg"])
+            config["stacked_path"] = georef["vrt"]
         if name and config["output_dir"] and not action.startswith("batch"):
             config["output_root"] = config["output_dir"]
             config["output_dir"] = os.path.join(config["output_dir"], name)
@@ -4956,7 +5298,7 @@ class PPEDockWidget(QDockWidget):
             visible = share >= self.FINDING_SHOW or self.finding_state(code) is not None
             if code in self.WEED_CODES and self._weeds_found():
                 visible = True  # always listed once rows were found
-            row["holder"].setVisible(visible)
+            row["holder"].setVisible(bool(visible))
             if visible:
                 mark, name, note = self.FINDING_TEXT[code]
                 rgb = {c: col for c, col, _n in FINDING_COLOURS}[code]
@@ -5046,24 +5388,13 @@ class PPEDockWidget(QDockWidget):
         title.setObjectName("cardTitle")
         box.addWidget(title)
         hint = QLabel(
-            "Try this if part of the field is masked badly, e.g. pale plots next to green ones. "
-            "PPE splits the field into zones of areas that look alike, from palest to greenest; bare ground "
-            "(roads, alleys, edges) is a zone of its own. "
-            "Inside a zone everything works as before, but the zone is fitted on its own and gets its own slider "
-            "below. "
-            "With plots (an image cut into plots, or a plot file), each plot is fitted on its own and plots that "
-            "look alike form a zone. "
-            "Each zone's slider starts at PPE's suggestion for it: the steadiest setting, where the zone's mask "
-            "changes least (↺ goes back to it). "
-            "The line under each slider says how much of the field the zone covers and how much of it is plant now. "
-            "Show zones on the map colours each zone, so you can see which slider moves which part. "
-            "Smooth zone borders blends the thresholds of neighbouring zones over 1.5 m in the finalized mask. "
-            "Follow the crop rows (optional) counts faint pixels on the rows a little more and pixels between rows "
-            "a little less. "
-            "Click to fix: click a wrong spot on the map and PPE moves only that zone's slider, just enough. "
-            "Save zones keeps the sliders for the next flight over the field; Load zones starts from them. "
-            "More zones give finer control; it takes one more run (a few seconds: PPE reuses the image it read). "
-            "Untick Use zones to undo at once: the earlier result comes back with no rerun."
+            "For fields where one slider is not right everywhere, e.g. pale plots next to green ones. "
+            "PPE splits the field into zones that look alike (palest to greenest; bare ground is one of them) and "
+            "gives each zone its own slider, starting at PPE's suggestion for it. "
+            "To change them: move a zone's slider, use Click to fix on a wrong spot, or set another number of zones "
+            "and press Remake. "
+            "Show zones on the map colours each zone, so you see which slider moves which part. "
+            "↺ Back to one threshold undoes the zones at once."
         )
         hint.setWordWrap(True)
         hint.setObjectName("ppeHint")
@@ -5080,6 +5411,7 @@ class PPEDockWidget(QDockWidget):
         )
         self.zone_button = QPushButton("Make zones")
         self.zone_button.setProperty("secondary", True)
+        self.zonal_check.setVisible(False)  # 4.17.0: Make zones is the switch; ↺ Back to one threshold undoes
         line.addWidget(self.zonal_check)
         line.addWidget(self.zone_count)
         line.addStretch(1)
@@ -5152,7 +5484,7 @@ class PPEDockWidget(QDockWidget):
         box.addWidget(self.zonal_status)
         self.zonal_check.toggled.connect(self._zonal_toggled)
         self.zone_count.valueChanged.connect(self._zonal_controls)
-        self.zone_button.clicked.connect(self._make_zones)
+        self.zone_button.clicked.connect(self._make_zones_clicked)
         self.zone_undo_button.clicked.connect(self._undo_zones)
         self._zonal_controls()
         return frame
@@ -5160,8 +5492,25 @@ class PPEDockWidget(QDockWidget):
     def _zones_in_result(self):
         return len((self.result or {}).get("zones") or [])
 
+    def _make_zones_clicked(self):
+        """Make (or remake) the zones. Drawn crop areas are replaced: one way at a time."""
+        if self.crop_rows and not any(row.get("zone") for row in self.crop_rows):
+            answer = QMessageBox.question(
+                self,
+                "Make zones",
+                "Zones replace the crop areas you drew (only one way is used at a time). Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.zonal_check.blockSignals(True)
+        self.zonal_check.setChecked(True)
+        self.zonal_check.blockSignals(False)
+        self._make_zones()
+
     def _zonal_controls(self, *_args):
-        on = self.zonal_check.isChecked()
+        on = True  # 4.17.0: no separate tick
         have = self._zones_in_result()
         ready = bool((self.result or {}).get("vote_path")) and not self._busy and not self._locked()
         self.zone_count.setEnabled(on and ready)
@@ -5419,6 +5768,35 @@ class PPEDockWidget(QDockWidget):
         self.add_crop_button.setVisible(not zones)
         if hasattr(self, "crops_moved_note"):
             self.crops_moved_note.setVisible(zones)
+        self._one_page_mode()
+
+    def review_mode(self):
+        """4.17.0: which way of setting thresholds is in use: 'one', 'zones' or 'crops' (only one at a time)."""
+        if any(row.get("zone") for row in self.crop_rows):
+            return "zones"
+        if self.crop_rows:
+            return "crops"
+        return "one"
+
+    def _one_page_mode(self):
+        if not hasattr(self, "one_slider_box"):
+            return
+        mode = self.review_mode()
+        self.one_slider_box.setVisible(mode != "zones")
+        self.one_folded.setVisible(mode == "zones")
+        self.one_folded_text.setText(
+            "Zones are setting the mask now: each zone has its own slider on the Zones tab, so this slider is folded"
+            " away. Only one way is used at a time."
+        )
+        self.zones_tip.setVisible(mode == "one" and bool((self.result or {}).get("vote_path")))
+
+    def _back_to_one_threshold(self):
+        """Leave zones (or drawn crops) and go back to the one slider."""
+        if self._busy:
+            return
+        if self.review_mode() == "zones":
+            self._undo_zones()
+        self.review_bar.setCurrentIndex(0 if self.sender() is self.one_back_button else 2)
 
     # 4.15.0: check the mask with hand labels ------------------------------------------------------------------
     def _check_box(self):
@@ -5654,7 +6032,7 @@ class PPEDockWidget(QDockWidget):
         buttons.addWidget(self.add_crop_button)
         buttons.addStretch()
         box.addLayout(buttons)
-        self.same_threshold = QCheckBox("Use the slider above for every crop")
+        self.same_threshold = QCheckBox("Use the One threshold slider for every crop")
         self.same_threshold.setVisible(False)
         box.addWidget(self.same_threshold)
         self.crop_progress = QProgressBar()
@@ -5735,7 +6113,7 @@ class PPEDockWidget(QDockWidget):
         remove.clicked.connect(lambda: self._remove_crop(row))
         edit.editingFinished.connect(self._crop_names_changed)
         slider.valueChanged.connect(lambda v: self._crop_slider_moved(row, v))
-        self.same_threshold.setVisible(len(self.crop_rows) > 1)
+        self.same_threshold.setVisible(len(self.crop_rows) > 1 and not any(r.get("zone") for r in self.crop_rows))
         edit.setFocus()
         return row
 
@@ -5857,7 +6235,7 @@ class PPEDockWidget(QDockWidget):
         self.crop_rows.remove(row)
         row["frame"].setParent(None)
         row["frame"].deleteLater()
-        self.same_threshold.setVisible(len(self.crop_rows) > 1)
+        self.same_threshold.setVisible(len(self.crop_rows) > 1 and not any(r.get("zone") for r in self.crop_rows))
         self._show_crop_layer()
         if had_area:
             if self._drawn_rows():
@@ -6136,6 +6514,7 @@ class PPEDockWidget(QDockWidget):
             ]
         if same:
             self.export_status.setText("Mask finalized. Choose what to export.")
+            self.other_status.setText("Choose the other image, then Mask the other image.")
         else:
             left = r.get("left_out") or {}
             added = r.get("added") or {} if r.get("added_pixels") else {}
@@ -6160,8 +6539,54 @@ class PPEDockWidget(QDockWidget):
         self.curve_dialog = dialog
         dialog.show()
 
+    BUSY_WORDS = {
+        "run": "Running PPE",
+        "apply": "Finalizing the mask",
+        "zones": "Preparing the zones",
+        "count": "Counting plants",
+        "training": "Writing training data",
+        "labels_create": "Creating labels",
+        "labels_write": "Writing labels",
+        "labels_buffers": "Updating the buffers",
+        "export_aoi": "Writing plot statistics",
+        "export_other": "Masking the other image",
+        "preview": "Reading the image",
+    }
+
+    def show_busy(self, action, on=True):
+        """4.17.0: '⏳ Running PPE…' under the goal while a job runs, and a busy cursor over the panel."""
+        if on:
+            action = str(action or "")
+            self._busy_text = self.BUSY_WORDS.get(action) or (
+                "Exporting" if action.startswith("export") else "Batch" if action.startswith("batch") else "Working"
+            )
+            self._busy_dots = 0
+            self._busy_tick()
+            self.busy_label.setVisible(True)
+            self._busy_timer.start()
+            self.widget().setCursor(Qt.CursorShape.BusyCursor)
+        else:
+            self._busy_timer.stop()
+            self.busy_label.setVisible(False)
+            self.widget().unsetCursor()
+
+    def _busy_tick(self, percent=None):
+        if percent is not None:
+            self._busy_percent = percent
+        else:
+            self._busy_dots = (self._busy_dots + 1) % 4
+        pct = getattr(self, "_busy_percent", None)
+        self.busy_label.setText(
+            "⏳ {}{}{}".format(self._busy_text, "." * self._busy_dots + " " * (3 - self._busy_dots),
+                              "  {} %".format(pct) if pct else "")
+        )
+
     def set_running(self, running, action="run"):
         self._busy = bool(running)
+        if running != getattr(self, "_busy_shown", False):
+            self._busy_shown = bool(running)
+            self._busy_percent = None
+            self.show_busy(action, running)
         if hasattr(self, "zonal_check"):
             self._zonal_controls()
         if running:
@@ -6178,6 +6603,7 @@ class PPEDockWidget(QDockWidget):
             self.export_vis_button,
             self.export_all_button,
             self.aoi_export_button,
+            self.other_button,
         ):
             button.setEnabled(not running and bool(self.result.get("mask_path")))
         self._refresh_goal_buttons()
@@ -6207,6 +6633,8 @@ class PPEDockWidget(QDockWidget):
             if action == "run":
                 self.run_summary.setText("PPE is processing the imagery in the background.")
 
+        if hasattr(self, "one_slider_box"):
+            self._one_page_mode()
         if self._locked():  # a finalized mask stays locked whatever job ends (4.11.2)
             for w in self._lockables():
                 w.setEnabled(False)
@@ -6231,6 +6659,8 @@ class PPEDockWidget(QDockWidget):
 
     def set_progress(self, percent, message):
         bar = self._bar_for(getattr(self, "_action", "run"))
+        if getattr(self, "_busy_shown", False):
+            self._busy_tick(int(percent))
         bar.setValue(percent)
         bar.setFormat("{}% · {}{}".format(percent, message, self._time_left(bar, percent)))
 
@@ -6482,9 +6912,11 @@ class PPEDockWidget(QDockWidget):
             self.export_vis_button,
             self.export_all_button,
             self.aoi_export_button,
+            self.other_button,
         ):
             button.setEnabled(True)
         self.export_status.setText("Mask finalized. Choose what to export.")
+        self.other_status.setText("Choose the other image, then Mask the other image.")
         self._refresh_goal_buttons()
 
     def set_exported(self, result):
@@ -6502,14 +6934,95 @@ class PPEDockWidget(QDockWidget):
                     result["aoi_csv"],
                 )
             )
+        elif result.get("other_path"):
+            self.other_status.setText(
+                "Done · {} band(s), {:.1f} % plant{}.\n{}".format(
+                    len(result.get("bands") or []),
+                    result.get("plant_pct", 0.0),
+                    " · coarser image: ppe_plant_fraction.tif holds each pixel's plant share"
+                    if result.get("fraction_path")
+                    else "",
+                    result.get("export_dir", ""),
+                )
+            )
         else:
             self.export_status.setText(
                 "Export complete · {} GeoTIFFs\n{}".format(result.get("export_count", 0), result.get("export_dir", ""))
             )
 
     def show_error(self, message):
-        QMessageBox.critical(self, "Plant Pixel Extractor", message)
+        """The error, with a button that saves the diagnostic log at once (4.16.1)."""
+        self._last_error = str(message or "")
+        diagnostics.record("Error shown: " + self._last_error)
         self._bar_for(getattr(self, "_action", "run")).setFormat("Failed")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setWindowTitle("Plant Pixel Extractor")
+        box.setText(self._last_error)
+        box.setInformativeText("To report it, save the diagnostic log and send it with a short note.")
+        save = box.addButton("Save diagnostic log…", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if box.clickedButton() is save:
+            self.save_diagnostic_log()
+
+    def _diagnostic_button(self):
+        """'Save diagnostic log…' (Run and Export tabs, and the error message)."""
+        button = QPushButton("Save diagnostic log…")
+        button.setProperty("secondary", True)
+        button.setToolTip(
+            "Save one text file with the PPE and QGIS versions, the image and mask details (size, CRS, pixel grid),"
+            " the settings, recent errors and the processing logs, to send when something goes wrong."
+        )
+        button.clicked.connect(lambda _checked=False: self.save_diagnostic_log())
+        self.diagnostic_buttons = getattr(self, "diagnostic_buttons", []) + [button]
+        return button
+
+    def diagnostic_state(self):
+        try:
+            config = self.build_config("run")
+        except Exception as err:
+            config = {"note": "settings could not be read: {}".format(err)}
+        return {
+            "config": config,
+            "result": dict(self.result or {}),
+            "log_text": self.log_view.toPlainText(),
+            "goal": self.goal.currentText(),
+            "tab": self.tabs.tabText(self.tabs.currentIndex()) if hasattr(self, "tabs") else "",
+            "last_error": getattr(self, "_last_error", ""),
+        }
+
+    def save_diagnostic_log(self, path=None):
+        """Ask where to save the diagnostic log (beside the outputs by default) and write it. Returns the path."""
+        state = self.diagnostic_state()
+        if path is None:
+            folder = (state["config"] or {}).get("output_dir") or QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.DocumentsLocation
+            )
+            if not os.path.isdir(folder):
+                folder = os.path.expanduser("~")
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Save the PPE diagnostic log", os.path.join(folder, diagnostics.default_name()),
+                "Text file (*.txt)"
+            )
+            if not path:
+                return ""
+        try:
+            diagnostics.write_report(path, state)
+        except Exception as err:
+            QMessageBox.warning(self, "Plant Pixel Extractor", "The diagnostic log could not be saved: {}".format(err))
+            return ""
+        self.append_log("Diagnostic log saved: {}".format(path))
+        try:
+            from qgis.utils import iface as _iface
+
+            _iface.messageBar().pushMessage(
+                "Plant Pixel Extractor", "Diagnostic log saved: {}".format(path), level=Qgis.MessageLevel.Success,
+                duration=8
+            )
+        except Exception:
+            pass
+        return path
 
     def closeEvent(self, event):
         self._save_settings()
@@ -6530,6 +7043,8 @@ class PPEDockWidget(QDockWidget):
             QFrame#ppeHeader { background: #17473a; border-radius: 8px; }
             QLabel#ppeTitle { color: #ffffff; font-size: 15px; font-weight: 700; background: transparent; }
             QLabel#ppeSubtitle { color: #cfe2d8; font-size: 11px; background: transparent; }
+            QLabel#ppeBusy { color: #17473a; background: #e8f3c8; border-radius: 6px; padding: 3px 8px;
+                             font-size: 11px; font-weight: 600; }
 
             QLabel#sectionTitle { color: #143d30; font-size: 15px; font-weight: 700; }
             QLabel#ppeHint { color: #5d7268; }

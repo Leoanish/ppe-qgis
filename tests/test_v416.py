@@ -39,12 +39,8 @@ class ReviewTab(unittest.TestCase):
         self.assertIsNone(w)  # no scroll area above it: always in view
         self.assertLess(d.widget().minimumSizeHint().width(), 360)  # same limit as the 4.12.2 test (fonts differ)
 
-    def test_check_card_is_folded_and_opens(self):
-        d = self.d
-        self.assertFalse(d.check_toggle.isChecked())
-        self.assertTrue(d.check_body.isHidden())
-        d.check_toggle.setChecked(True)
-        self.assertFalse(d.check_body.isHidden())
+    def test_check_card_is_not_shown(self):
+        self.assertTrue(self.d.check_frame.isHidden())  # 4.17.0: removed from the panel at Anish's request
 
     def test_sliders_take_keyboard_focus(self):
         from qgis.PyQt.QtCore import Qt

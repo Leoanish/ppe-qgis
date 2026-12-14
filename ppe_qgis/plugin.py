@@ -29,6 +29,7 @@ from .layer_utils import (
     zoom_to_layer,
     ROLE_KEY,
 )
+from . import diagnostics
 from .errors import friendly
 from .process_runner import describe_error, PPEPreviewRunner, PPEProcessRunner
 from .native_engine import clean_old_runs, load_batch_result
@@ -63,8 +64,10 @@ class PPEPlugin:
         self.action.triggered.connect(self.run)
         self.iface.addToolBarIcon(self.action)
         self.iface.addPluginToRasterMenu("Plant Pixel Extractor", self.action)
+        diagnostics.install()  # 4.16.1: remember PPE's Python errors for the diagnostic log
 
     def unload(self):
+        diagnostics.uninstall()
         if self.runner.is_running:
             self.runner.cancel()
         if self.action is not None:
@@ -375,6 +378,23 @@ class PPEPlugin:
                 zoom_to_layer(self.iface, live, keep_view=keep_view)
 
         QTimer.singleShot(150, go)
+        self._refresh_map_later()
+
+    def _refresh_map_later(self):
+        """4.17.0: redraw PPE's layers shortly after they change, twice (QGIS can draw a new layer before its file
+        or overviews are complete, and then shows nothing until the map is moved)."""
+
+        def redraw():
+            try:
+                for layer in list(self.layers.values()):
+                    if layer is not None and layer.isValid():
+                        layer.triggerRepaint()
+                self.iface.mapCanvas().refreshAllLayers()
+            except (AttributeError, RuntimeError):
+                pass
+
+        QTimer.singleShot(400, redraw)
+        QTimer.singleShot(1500, redraw)
 
     def _restore_result(self, result):
         """4.14.1: show an earlier result of this image again (undo zones) without running PPE."""
@@ -423,8 +443,31 @@ class PPEPlugin:
     def _runner_state_changed(self, running):
         if self.dock is not None:
             self.dock.set_running(running, self.current_action)
+            if not running and getattr(self.dock, "chain_ready", False):
+                self.dock.chain_ready = False
+                QTimer.singleShot(0, self._chain_step)
+
+    def _chain_step(self):
+        """4.16.1 Quick count: start the next step once the last one has finished."""
+        d = self.dock
+        chain = list(getattr(d, "chain", None) or []) if d is not None else []
+        if not chain:
+            return
+        step = chain.pop(0)
+        d.chain = chain
+        if step == "apply":
+            d.append_log("Quick count: finalizing the mask at the suggested threshold {:.2f}.".format(d.threshold()))
+            d._emit_apply()
+        elif step == "count":
+            d.show_tab("count")
+            d._emit_count(False)
 
     def _job_succeeded(self, result):
+        if self.dock is not None and getattr(self.dock, "chain", None):
+            if self.current_action in ("run", "apply"):
+                self.dock.chain_ready = True  # the next step starts when this job's thread has ended
+            else:
+                self.dock.chain = []
         if self.current_action == "batch_run":
             self.dock.set_batch(result)
             done = sum(1 for e in result.get("items", []) if e.get("status") == "done")
@@ -503,6 +546,8 @@ class PPEPlugin:
             message = (
                 "AOI plot statistics export complete."
                 if result.get("aoi_csv")
+                else "The mask is on the other image: plant-only bands written."
+                if result.get("other_path")
                 else "Plant-only GeoTIFF export complete."
             )
             self._message(message, Qgis.MessageLevel.Success)
@@ -525,6 +570,7 @@ class PPEPlugin:
                 # colour) steps aside until a slider moves or a finding kind is ticked.
                 set_layer_visible(self.layers.get("votes"), False)
             self.dock.set_applied(result)
+            self._refresh_map_later()  # 4.17.0: the finalized mask shows at once, without zooming
             if self.dock.batch and self.dock.batch.get("open"):
                 self.dock.batch_mask_written(result)  # a batch image: stay where the user is
             else:
@@ -663,6 +709,8 @@ class PPEPlugin:
         )
 
     def _job_failed(self, message):
+        if self.dock is not None:
+            self.dock.chain, self.dock.chain_ready = [], False  # a failed step ends a Quick count
         message = (
             friendly(message) or "PPE stopped without an error message; the Log box on the Run tab has the details."
         )
