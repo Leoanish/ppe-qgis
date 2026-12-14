@@ -35,8 +35,8 @@ def _excepthook(kind, value, tb):
         text = "".join(traceback.format_exception(kind, value, tb))
         if "ppe_qgis" in text or "plant pixel" in text.lower():
             record("Uncaught Python error:\n" + text)
-    except Exception:
-        pass
+    except Exception as err:  # never let the hook itself fail: QGIS must still get the error
+        sys.stderr.write("PPE diagnostics could not record an error: {}\n".format(err))
     previous = _HOOK["previous"] or sys.__excepthook__
     previous(kind, value, tb)
 
@@ -46,8 +46,8 @@ def _log_received(message, tag, level):
         if str(tag or "").strip().lower() in _LOG_TAGS and ("ppe_qgis" in str(message) or "ppe" in str(tag).lower()
                                                             or "plant pixel" in str(tag).lower()):
             record("[{}] {}".format(tag, message))
-    except Exception:
-        pass
+    except Exception as err:  # a log message that cannot be read must not break QGIS's message log
+        sys.stderr.write("PPE diagnostics could not read a log message: {}\n".format(err))
 
 
 def install():
@@ -75,8 +75,8 @@ def uninstall():
     if _HOOK["log"] is not None:
         try:
             _HOOK["log"].messageReceived.disconnect(_log_received)
-        except Exception:
-            pass
+        except (TypeError, RuntimeError) as err:  # already disconnected, or the log is gone
+            sys.stderr.write("PPE diagnostics: message log was already disconnected ({})\n".format(err))
     _HOOK.update(previous=None, installed=False, log=None)
 
 
@@ -92,8 +92,8 @@ def environment_lines():
         from qgis.PyQt.QtCore import QT_VERSION_STR, PYQT_VERSION_STR
 
         lines.append("Qt: {} · PyQt: {}".format(QT_VERSION_STR, PYQT_VERSION_STR))
-    except Exception:
-        pass
+    except ImportError as err:
+        lines.append("Qt: unknown ({})".format(err))
     try:
         from osgeo import gdal, osr
 

@@ -482,10 +482,13 @@ def same_crs(wkt_a, wkt_b):
     if a is None or b is None:
         return False
     try:
-        if a.IsSame(b, ["IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES", "CRITERION=EQUIVALENT_EXCEPT_AXIS_ORDER_GEOGCRS"]):
-            return True
-    except Exception:
-        pass
+        same = a.IsSame(
+            b, ["IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES", "CRITERION=EQUIVALENT_EXCEPT_AXIS_ORDER_GEOGCRS"]
+        )
+    except (TypeError, RuntimeError, ValueError):  # older GDAL: compare the parameters below
+        same = False
+    if same:
+        return True
     if a.IsLocal() and b.IsLocal():
         return abs(a.GetLinearUnits() - b.GetLinearUnits()) < 1e-9
     return _crs_words(a) == _crs_words(b)
